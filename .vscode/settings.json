@@ -1,0 +1,8 @@
+{
+    "css.hover.documentation": true,
+    "python.defaultInterpreterPath": "${workspaceFolder}/services/analysis_service/.venv/Scripts/python.exe",
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}/services/analysis_service"
+    ],
+    "python.terminal.activateEnvironment": true
+}
