@@ -1,75 +1,56 @@
 # SignalMerge
 
-AI-powered duplicate report detection (learning project). This foundation has two independently running FastAPI microservices under `services/`.
+AI-powered duplicate report detection (learning project). Two FastAPI microservices under `services/`, plus PostgreSQL for Report Service persistence.
 
 | Service | Port | Role |
 |---|---|---|
-| Report Service | 8001 | Accept report collections, orchestrate analysis over HTTP, persist results |
-| Analysis Service | 8002 | Exact-text duplicate matching (temporary non-AI method; stateless) |
+| Report Service | 8001 (published to localhost only) | Accept report collections, orchestrate analysis over HTTP, persist results |
+| Analysis Service | 8002 (internal) | Exact-text duplicate matching (temporary non-AI method; stateless) |
+| PostgreSQL | 5432 (internal) | Analysis persistence for Report Service |
 
 Matching method is explicitly `exact` — not AI embeddings yet.
 
 ## Prerequisites
 
-- Python 3.11+ recommended
-- Docker (for local PostgreSQL)
-- Windows PowerShell
+- Docker Desktop / Docker Engine with Compose v2
+- Windows PowerShell (or any shell that can run `docker compose`)
 
-## Local startup (PowerShell)
+## Docker Compose startup (recommended)
 
-### 0. Start PostgreSQL
-
-```powershell
-docker run --name signalmerge-postgres `
-  -e POSTGRES_USER=signalmerge `
-  -e POSTGRES_PASSWORD=signalmerge `
-  -e POSTGRES_DB=signalmerge `
-  -p 5432:5432 `
-  -d postgres:16
-```
-
-Reuse an existing container with `docker start signalmerge-postgres`.
-
-### 1. Start Analysis Service (port 8002)
+From the repository root:
 
 ```powershell
-cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\analysis_service"
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-uvicorn app.main:app --host 127.0.0.1 --port 8002
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
+Copy-Item .env.example .env
+docker compose up --build -d
 ```
 
-### 2. Start Report Service (port 8001)
+What Compose starts:
 
-In a second terminal:
+1. **postgres** — healthy before dependents start; data in volume `postgres_data`
+2. **migrate** — one-shot `alembic upgrade head`, then exits
+3. **analysis-service** — internal only (`http://analysis-service:8002`)
+4. **report-service** — published at `http://127.0.0.1:8001` only
+
+Internal services use Compose DNS names on the `signalmerge` network. Analysis Service and PostgreSQL are not published to the host.
+
+Useful commands:
 
 ```powershell
-cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\report_service"
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-$env:ANALYSIS_SERVICE_URL = "http://127.0.0.1:8002"
-$env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge"
-alembic upgrade head
-uvicorn app.main:app --host 127.0.0.1 --port 8001
+docker compose ps
+docker compose logs -f report-service
+docker compose down
+# wipe DB volume as well:
+docker compose down -v
 ```
-
-Defaults if unset:
-
-- `ANALYSIS_SERVICE_URL` → `http://127.0.0.1:8002`
-- `DATABASE_URL` → `postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge`
-
-See `services/report_service/.env.example`.
 
 ## Manual verification
 
 ```powershell
-# Health checks
+# Health (Report Service only is reachable from the host)
 Invoke-RestMethod http://127.0.0.1:8001/health
-Invoke-RestMethod http://127.0.0.1:8002/health
 
-# Successful analysis (identical texts grouped); response includes analysis id
+# Successful analysis; response includes analysis id
 $result = Invoke-RestMethod -Method POST http://127.0.0.1:8001/api/v1/analyses `
   -ContentType "application/json" `
   -Body '{"reports":[{"id":"1","text":"same"},{"id":"2","text":"same"},{"id":"3","text":"other"}]}'
@@ -87,11 +68,42 @@ try {
 } catch {
   $_.Exception.Response.StatusCode.value__
 }
+```
 
-# Stop Analysis Service, then retry (expect 502; failed row still persisted)
-Invoke-RestMethod -Method POST http://127.0.0.1:8001/api/v1/analyses `
-  -ContentType "application/json" `
-  -Body '{"reports":[{"id":"1","text":"a"},{"id":"2","text":"b"}]}'
+## Local development (without Compose)
+
+### PostgreSQL
+
+```powershell
+docker run --name signalmerge-postgres `
+  -e POSTGRES_USER=signalmerge `
+  -e POSTGRES_PASSWORD=signalmerge `
+  -e POSTGRES_DB=signalmerge `
+  -p 5432:5432 `
+  -d postgres:16.6
+```
+
+### Analysis Service (port 8002)
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\analysis_service"
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8002
+```
+
+### Report Service (port 8001)
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\report_service"
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+$env:ANALYSIS_SERVICE_URL = "http://127.0.0.1:8002"
+$env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge"
+alembic upgrade head
+uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
 ## Automated tests
@@ -99,10 +111,12 @@ Invoke-RestMethod -Method POST http://127.0.0.1:8001/api/v1/analyses `
 ```powershell
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\analysis_service"
 .\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
 pytest
 
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\report_service"
 .\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
 $env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge"
 alembic upgrade head
 pytest
@@ -126,3 +140,4 @@ Reports: 2–50 items; each `text` nonempty after trim, max 500 characters.
 - Statuses: `pending`, `completed`, `failed`
 - DB transactions are committed before/after upstream HTTP calls (never held open across them)
 - Original report payloads are not stored; `result` holds analysis output only
+- Migrations run as the Compose `migrate` one-shot service before Report Service starts

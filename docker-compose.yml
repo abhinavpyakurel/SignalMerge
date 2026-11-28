@@ -1,0 +1,97 @@
+services:
+  postgres:
+    image: postgres:16.6
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-signalmerge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-signalmerge}
+      POSTGRES_DB: ${POSTGRES_DB:-signalmerge}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-signalmerge} -d ${POSTGRES_DB:-signalmerge}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - signalmerge
+
+  migrate:
+    build:
+      context: ./services/report_service
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      # Host must be the Compose DNS name; do not reuse a host-local DATABASE_URL.
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-signalmerge}:${POSTGRES_PASSWORD:-signalmerge}@postgres:5432/${POSTGRES_DB:-signalmerge}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - signalmerge
+
+  analysis-service:
+    build:
+      context: ./services/analysis_service
+      dockerfile: Dockerfile
+    environment:
+      # Stateless; no database configuration.
+      APP_ENV: ${APP_ENV:-production}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - signalmerge
+
+  report-service:
+    build:
+      context: ./services/report_service
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      ANALYSIS_SERVICE_URL: http://analysis-service:8002
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-signalmerge}:${POSTGRES_PASSWORD:-signalmerge}@postgres:5432/${POSTGRES_DB:-signalmerge}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      analysis-service:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - signalmerge
+
+volumes:
+  postgres_data:
+
+networks:
+  signalmerge:
+    driver: bridge
