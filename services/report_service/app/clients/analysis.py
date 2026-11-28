@@ -35,6 +35,13 @@ class AnalysisServiceClient:
                 detail="Analysis Service is unreachable",
             ) from exc
 
+        # Preserve upstream timeout / quota unavailability for the public API.
+        if response.status_code in (503, 504):
+            detail = "Analysis Service is temporarily unavailable"
+            if response.status_code == 504:
+                detail = "Analysis Service request timed out"
+            raise HTTPException(status_code=response.status_code, detail=detail)
+
         if response.status_code != 200:
             raise HTTPException(
                 status_code=502,

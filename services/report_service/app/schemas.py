@@ -42,7 +42,10 @@ class AnalysisResult(BaseModel):
     """Non-sensitive analysis output. Does not include original report payloads."""
 
     method: str = Field(
-        description="Duplicate matching method. Currently exact text matching, not AI."
+        description=(
+            "Duplicate matching method from Analysis Service. "
+            "Current producer value is 'embedding'."
+        )
     )
     duplicate_groups: list[DuplicateGroup]
     unique_count: int

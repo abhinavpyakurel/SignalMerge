@@ -34,7 +34,12 @@ class DuplicateGroup(BaseModel):
 
 
 class AnalyzeResponse(BaseModel):
-    method: str = Field(description="Duplicate matching method. Currently exact text matching, not AI.")
+    method: str = Field(
+        description=(
+            "Duplicate matching method. Analysis Service returns 'embedding' "
+            "(Cloudflare Workers AI BGE cosine similarity)."
+        )
+    )
     duplicate_groups: list[DuplicateGroup]
     unique_count: int
     duplicate_count: int

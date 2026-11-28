@@ -40,8 +40,13 @@ services:
       context: ./services/analysis_service
       dockerfile: Dockerfile
     environment:
-      # Stateless; no database configuration.
+      # Stateless; embeddings via Cloudflare Workers AI (no database).
       APP_ENV: ${APP_ENV:-production}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-@cf/baai/bge-small-en-v1.5}
+      SIMILARITY_THRESHOLD: ${SIMILARITY_THRESHOLD:-0.85}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-50}
     healthcheck:
       test:
         [

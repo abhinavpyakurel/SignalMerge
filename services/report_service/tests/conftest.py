@@ -11,7 +11,7 @@ from app.schemas import AnalysisResult, DuplicateGroup
 @pytest.fixture
 def sample_result() -> AnalysisResult:
     return AnalysisResult(
-        method="exact",
+        method="embedding",
         duplicate_groups=[
             DuplicateGroup(report_ids=["r1", "r2"], canonical_text="Server is down")
         ],

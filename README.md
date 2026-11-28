@@ -6,15 +6,16 @@ AI-powered duplicate report detection (learning project). Two FastAPI microservi
 |---|---|---|
 | Gateway (NGINX) | 8080 (published to localhost only) | Public API entry; routes `/api/v1/` to Report Service |
 | Report Service | 8001 (internal) | Accept report collections, orchestrate analysis over HTTP, persist results |
-| Analysis Service | 8002 (internal) | Exact-text duplicate matching (temporary non-AI method; stateless) |
+| Analysis Service | 8002 (internal) | Cloudflare Workers AI BGE-small embeddings + cosine duplicate matching (stateless) |
 | PostgreSQL | 5432 (internal) | Analysis persistence for Report Service |
 
-Matching method is explicitly `exact` — not AI embeddings yet.
+Matching method is `embedding` (BGE-small cosine similarity). There is no silent fallback to exact-text matching.
 
 ## Prerequisites
 
 - Docker Desktop / Docker Engine with Compose v2
 - Windows PowerShell (or any shell that can run `docker compose`)
+- Cloudflare Workers AI credentials (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`)
 
 ## Docker Compose startup (recommended)
 
@@ -23,6 +24,7 @@ From the repository root:
 ```powershell
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
 Copy-Item .env.example .env
+# Edit .env and set CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN
 docker compose up --build -d
 ```
 
@@ -30,7 +32,7 @@ What Compose starts:
 
 1. **postgres** — healthy before dependents start; data in volume `postgres_data`
 2. **migrate** — one-shot `alembic upgrade head`, then exits
-3. **analysis-service** — internal only (`http://analysis-service:8002`)
+3. **analysis-service** — internal only (`http://analysis-service:8002`); calls Cloudflare Workers AI
 4. **report-service** — internal only (`http://report-service:8001`)
 5. **gateway** — published at `http://127.0.0.1:8080` only; proxies `/api/v1/` to Report Service
 
@@ -41,6 +43,7 @@ Useful commands:
 ```powershell
 docker compose ps
 docker compose logs -f gateway
+docker compose logs -f analysis-service
 docker compose down
 # wipe DB volume as well:
 docker compose down -v
@@ -52,12 +55,13 @@ docker compose down -v
 # Gateway health (local NGINX response; not a backend proxy)
 Invoke-RestMethod http://127.0.0.1:8080/health
 
-# Successful analysis via gateway; response includes analysis id
+# Successful analysis via gateway; response includes analysis id and method=embedding
 $result = Invoke-RestMethod -Method POST http://127.0.0.1:8080/api/v1/analyses `
   -ContentType "application/json" `
-  -Body '{"reports":[{"id":"1","text":"same"},{"id":"2","text":"same"},{"id":"3","text":"other"}]}'
+  -Body '{"reports":[{"id":"1","text":"The payment server is down"},{"id":"2","text":"Payment server outage right now"},{"id":"3","text":"I cannot reset my password"}]}'
 $result
 $result.id
+$result.result.method
 
 # Fetch persisted non-sensitive result
 Invoke-RestMethod "http://127.0.0.1:8080/api/v1/analyses/$($result.id)"
@@ -75,7 +79,6 @@ try {
 # Report Service, Analysis Service, and Postgres are not published:
 #   http://127.0.0.1:8001  http://127.0.0.1:8002  localhost:5432
 # Gateway must not expose internal or backend health paths:
-#   http://127.0.0.1:8080/health on backends is gateway-local only
 #   http://127.0.0.1:8080/internal/v1/analyze → 404
 ```
 
@@ -99,6 +102,10 @@ cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\analysis_service"
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt
+$env:CLOUDFLARE_ACCOUNT_ID = "<account-id>"
+$env:CLOUDFLARE_API_TOKEN = "<api-token>"
+$env:EMBEDDING_MODEL = "@cf/baai/bge-small-en-v1.5"
+$env:SIMILARITY_THRESHOLD = "0.85"
 uvicorn app.main:app --host 127.0.0.1 --port 8002
 ```
 
@@ -122,6 +129,10 @@ cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\analysis_service"
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt
 pytest
+# Opt-in real Cloudflare inference smoke (never runs by default):
+$env:RUN_EMBEDDING_SMOKE = "1"
+# credentials already in environment / .env
+pytest -m smoke
 
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\report_service"
 .\.venv\Scripts\Activate.ps1
@@ -131,7 +142,7 @@ alembic upgrade head
 pytest
 ```
 
-Unit tests mock persistence. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable.
+Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`.
 
 ## API summary
 
@@ -141,6 +152,21 @@ Unit tests mock persistence. Integration tests (`pytest -m integration`) require
 - `POST /internal/v1/analyze` — Analysis Service (internal only; not routed by the gateway)
 
 Reports: 2–50 items; each `text` nonempty after trim, max 500 characters.
+
+Public upstream failure mapping (via Report Service):
+
+- `503` — Cloudflare quota / rate-limit exhaustion (or Analysis unavailable)
+- `504` — embedding / analysis timeout
+- `502` — invalid embeddings or unexpected Analysis Service response
+
+## Matching notes (Analysis Service)
+
+- Model: `@cf/baai/bge-small-en-v1.5` (384-d) via Cloudflare Workers AI REST API
+- Inputs are sent in HTTPX batches (`EMBEDDING_BATCH_SIZE`, default 50)
+- Duplicate groups use cosine similarity >= `SIMILARITY_THRESHOLD` (default 0.85) with union-find
+- **Transitive grouping:** if A~B and B~C meet the threshold, A and C share a group even when A~C is below the threshold
+- Embeddings must be finite and nonzero; batch counts must match input size
+- Failures never fall back to exact-text matching
 
 ## Gateway notes
 
@@ -156,5 +182,5 @@ Reports: 2–50 items; each `text` nonempty after trim, max 500 characters.
 - Table `analyses`: `id` (UUID), `status`, `report_count`, `result` (JSONB), `created_at`, `updated_at`
 - Statuses: `pending`, `completed`, `failed`
 - DB transactions are committed before/after upstream HTTP calls (never held open across them)
-- Original report payloads are not stored; `result` holds analysis output only
+- Original report payloads are not stored; `result` holds analysis output only (`method` is `embedding`)
 - Migrations run as the Compose `migrate` one-shot service before Report Service starts

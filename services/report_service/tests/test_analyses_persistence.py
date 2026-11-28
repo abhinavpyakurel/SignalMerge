@@ -62,7 +62,7 @@ def client() -> TestClient:
 @requires_postgres
 def test_create_persists_completed_and_get_returns_non_sensitive(client: TestClient) -> None:
     upstream = AnalysisResult(
-        method="exact",
+        method="embedding",
         duplicate_groups=[
             DuplicateGroup(report_ids=["r1", "r2"], canonical_text="Server is down")
         ],
@@ -81,7 +81,7 @@ def test_create_persists_completed_and_get_returns_non_sensitive(client: TestCli
     analysis_id = uuid.UUID(created["id"])
     assert created["status"] == AnalysisStatus.COMPLETED.value
     assert created["report_count"] == 3
-    assert created["result"]["method"] == "exact"
+    assert created["result"]["method"] == "embedding"
     assert "reports" not in created
 
     stored = repository.get_analysis(analysis_id)

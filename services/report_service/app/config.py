@@ -11,5 +11,6 @@ DATABASE_URL = os.getenv(
 )
 
 # Explicit HTTP timeouts for upstream Analysis Service calls.
+# Read budget must cover Cloudflare embedding latency under the gateway proxy timeout.
 HTTP_CONNECT_TIMEOUT_SECONDS = 2.0
-HTTP_READ_TIMEOUT_SECONDS = 5.0
+HTTP_READ_TIMEOUT_SECONDS = 25.0
