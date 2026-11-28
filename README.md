@@ -1,10 +1,11 @@
 # SignalMerge
 
-AI-powered duplicate report detection (learning project). Two FastAPI microservices under `services/`, plus PostgreSQL for Report Service persistence.
+AI-powered duplicate report detection (learning project). Two FastAPI microservices under `services/`, PostgreSQL for Report Service persistence, and an NGINX API gateway as the only public Compose entrypoint.
 
 | Service | Port | Role |
 |---|---|---|
-| Report Service | 8001 (published to localhost only) | Accept report collections, orchestrate analysis over HTTP, persist results |
+| Gateway (NGINX) | 8080 (published to localhost only) | Public API entry; routes `/api/v1/` to Report Service |
+| Report Service | 8001 (internal) | Accept report collections, orchestrate analysis over HTTP, persist results |
 | Analysis Service | 8002 (internal) | Exact-text duplicate matching (temporary non-AI method; stateless) |
 | PostgreSQL | 5432 (internal) | Analysis persistence for Report Service |
 
@@ -30,15 +31,16 @@ What Compose starts:
 1. **postgres** — healthy before dependents start; data in volume `postgres_data`
 2. **migrate** — one-shot `alembic upgrade head`, then exits
 3. **analysis-service** — internal only (`http://analysis-service:8002`)
-4. **report-service** — published at `http://127.0.0.1:8001` only
+4. **report-service** — internal only (`http://report-service:8001`)
+5. **gateway** — published at `http://127.0.0.1:8080` only; proxies `/api/v1/` to Report Service
 
-Internal services use Compose DNS names on the `signalmerge` network. Analysis Service and PostgreSQL are not published to the host.
+Internal services use Compose DNS names on the `signalmerge` network. Report Service, Analysis Service, and PostgreSQL are not published to the host. The gateway does not expose backend `/health`, `/internal/`, or Analysis Service.
 
 Useful commands:
 
 ```powershell
 docker compose ps
-docker compose logs -f report-service
+docker compose logs -f gateway
 docker compose down
 # wipe DB volume as well:
 docker compose down -v
@@ -47,27 +49,34 @@ docker compose down -v
 ## Manual verification
 
 ```powershell
-# Health (Report Service only is reachable from the host)
-Invoke-RestMethod http://127.0.0.1:8001/health
+# Gateway health (local NGINX response; not a backend proxy)
+Invoke-RestMethod http://127.0.0.1:8080/health
 
-# Successful analysis; response includes analysis id
-$result = Invoke-RestMethod -Method POST http://127.0.0.1:8001/api/v1/analyses `
+# Successful analysis via gateway; response includes analysis id
+$result = Invoke-RestMethod -Method POST http://127.0.0.1:8080/api/v1/analyses `
   -ContentType "application/json" `
   -Body '{"reports":[{"id":"1","text":"same"},{"id":"2","text":"same"},{"id":"3","text":"other"}]}'
 $result
 $result.id
 
 # Fetch persisted non-sensitive result
-Invoke-RestMethod "http://127.0.0.1:8001/api/v1/analyses/$($result.id)"
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/analyses/$($result.id)"
 
 # Invalid input (expect 422)
 try {
-  Invoke-RestMethod -Method POST http://127.0.0.1:8001/api/v1/analyses `
+  Invoke-RestMethod -Method POST http://127.0.0.1:8080/api/v1/analyses `
     -ContentType "application/json" `
     -Body '{"reports":[{"id":"1","text":"only-one"}]}'
 } catch {
   $_.Exception.Response.StatusCode.value__
 }
+
+# Isolation checks (expect connection refused / unreachable)
+# Report Service, Analysis Service, and Postgres are not published:
+#   http://127.0.0.1:8001  http://127.0.0.1:8002  localhost:5432
+# Gateway must not expose internal or backend health paths:
+#   http://127.0.0.1:8080/health on backends is gateway-local only
+#   http://127.0.0.1:8080/internal/v1/analyze → 404
 ```
 
 ## Local development (without Compose)
@@ -126,12 +135,20 @@ Unit tests mock persistence. Integration tests (`pytest -m integration`) require
 
 ## API summary
 
-- `GET /health` — both services
-- `POST /api/v1/analyses` — Report Service (validate, persist pending → call Analysis Service → completed/failed)
-- `GET /api/v1/analyses/{id}` — Report Service (unguessable UUID; non-sensitive fields only)
-- `POST /internal/v1/analyze` — Analysis Service (internal, stateless)
+- `GET /health` — gateway (Compose public); each service also has its own internal `/health`
+- `POST /api/v1/analyses` — Report Service via gateway (validate, persist pending → call Analysis Service → completed/failed)
+- `GET /api/v1/analyses/{id}` — Report Service via gateway (unguessable UUID; non-sensitive fields only)
+- `POST /internal/v1/analyze` — Analysis Service (internal only; not routed by the gateway)
 
 Reports: 2–50 items; each `text` nonempty after trim, max 500 characters.
+
+## Gateway notes
+
+- Public entry: `http://127.0.0.1:8080`
+- Routes `/api/v1/` to Report Service; all other paths return 404
+- Forwards `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`
+- `client_max_body_size 1m`; rate limit ~10 req/s per client with burst 20
+- Upstream timeouts: connect 5s, send/read 30s
 
 ## Persistence notes (Report Service)
 
