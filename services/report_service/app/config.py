@@ -5,6 +5,11 @@ ANALYSIS_SERVICE_URL = os.getenv(
     "http://127.0.0.1:8002",
 ).rstrip("/")
 
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge",
+)
+
 # Explicit HTTP timeouts for upstream Analysis Service calls.
 HTTP_CONNECT_TIMEOUT_SECONDS = 2.0
 HTTP_READ_TIMEOUT_SECONDS = 5.0

@@ -4,7 +4,8 @@ import httpx
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.schemas import AnalysisResponse, DuplicateGroup
+from app.models import AnalysisStatus
+from app.schemas import AnalysisResult, DuplicateGroup
 
 client = TestClient(app)
 
@@ -51,8 +52,8 @@ def test_analyses_rejects_text_over_500_chars() -> None:
     assert response.status_code == 422
 
 
-def test_analyses_success_from_upstream() -> None:
-    upstream = AnalysisResponse(
+def test_analyses_success_from_upstream(mock_repository) -> None:
+    upstream = AnalysisResult(
         method="exact",
         duplicate_groups=[
             DuplicateGroup(report_ids=["r1", "r2"], canonical_text="Server is down")
@@ -68,12 +69,18 @@ def test_analyses_success_from_upstream() -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["method"] == "exact"
-    assert body["duplicate_groups"][0]["report_ids"] == ["r1", "r2"]
-    assert body["unique_count"] == 2
+    assert body["id"] == str(mock_repository["pending"].id)
+    assert body["status"] == AnalysisStatus.COMPLETED.value
+    assert body["report_count"] == 3
+    assert body["result"]["method"] == "exact"
+    assert body["result"]["duplicate_groups"][0]["report_ids"] == ["r1", "r2"]
+    assert body["result"]["unique_count"] == 2
+    mock_repository["create"].assert_called_once_with(report_count=3)
+    mock_repository["complete"].assert_called_once()
+    mock_repository["fail"].assert_not_called()
 
 
-def test_analyses_returns_502_when_upstream_unreachable() -> None:
+def test_analyses_returns_502_when_upstream_unreachable(mock_repository) -> None:
     mock_client = AsyncMock()
     mock_client.__aenter__.return_value = mock_client
     mock_client.__aexit__.return_value = None
@@ -84,9 +91,10 @@ def test_analyses_returns_502_when_upstream_unreachable() -> None:
 
     assert response.status_code == 502
     assert "unreachable" in response.json()["detail"].lower()
+    mock_repository["fail"].assert_called_once_with(mock_repository["pending"].id)
 
 
-def test_analyses_returns_504_on_upstream_timeout() -> None:
+def test_analyses_returns_504_on_upstream_timeout(mock_repository) -> None:
     mock_client = AsyncMock()
     mock_client.__aenter__.return_value = mock_client
     mock_client.__aexit__.return_value = None
@@ -97,9 +105,10 @@ def test_analyses_returns_504_on_upstream_timeout() -> None:
 
     assert response.status_code == 504
     assert "timed out" in response.json()["detail"].lower()
+    mock_repository["fail"].assert_called_once_with(mock_repository["pending"].id)
 
 
-def test_analyses_returns_502_on_invalid_upstream_body() -> None:
+def test_analyses_returns_502_on_invalid_upstream_body(mock_repository) -> None:
     upstream_response = httpx.Response(
         status_code=200,
         json={"unexpected": True},
@@ -115,3 +124,26 @@ def test_analyses_returns_502_on_invalid_upstream_body() -> None:
 
     assert response.status_code == 502
     assert "invalid" in response.json()["detail"].lower()
+    mock_repository["fail"].assert_called_once_with(mock_repository["pending"].id)
+
+
+def test_get_analysis_returns_record(mock_repository, sample_result) -> None:
+    pending = mock_repository["pending"]
+    pending.status = AnalysisStatus.COMPLETED.value
+    pending.result = sample_result.model_dump()
+    mock_repository["get"].return_value = pending
+
+    response = client.get(f"/api/v1/analyses/{pending.id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == str(pending.id)
+    assert body["status"] == AnalysisStatus.COMPLETED.value
+    assert body["result"]["method"] == "exact"
+    assert "reports" not in body
+
+
+def test_get_analysis_returns_404_when_missing(mock_repository) -> None:
+    mock_repository["get"].return_value = None
+    response = client.get("/api/v1/analyses/00000000-0000-4000-8000-000000000001")
+    assert response.status_code == 404

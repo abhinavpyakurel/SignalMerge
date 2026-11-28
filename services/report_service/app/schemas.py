@@ -1,4 +1,9 @@
+import uuid
+from datetime import datetime
+
 from pydantic import BaseModel, Field, field_validator
+
+from app.models import AnalysisStatus
 
 
 class ReportItem(BaseModel):
@@ -33,8 +38,25 @@ class DuplicateGroup(BaseModel):
     canonical_text: str
 
 
-class AnalysisResponse(BaseModel):
-    method: str = Field(description="Duplicate matching method. Currently exact text matching, not AI.")
+class AnalysisResult(BaseModel):
+    """Non-sensitive analysis output. Does not include original report payloads."""
+
+    method: str = Field(
+        description="Duplicate matching method. Currently exact text matching, not AI."
+    )
     duplicate_groups: list[DuplicateGroup]
     unique_count: int
     duplicate_count: int
+
+
+# Backward-compatible alias used by the Analysis Service client.
+AnalysisResponse = AnalysisResult
+
+
+class AnalysisRecordResponse(BaseModel):
+    id: uuid.UUID
+    status: AnalysisStatus
+    report_count: int
+    result: AnalysisResult | None = None
+    created_at: datetime
+    updated_at: datetime
