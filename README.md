@@ -1,10 +1,10 @@
 # SignalMerge
 
-AI-powered duplicate report detection (learning project). Two FastAPI microservices under `services/`, PostgreSQL for Report Service persistence, and an NGINX API gateway as the only public Compose entrypoint.
+AI-powered duplicate report detection (learning project). Two FastAPI microservices under `services/`, a React SPA under `web/`, PostgreSQL for Report Service persistence, and an NGINX gateway as the only public Compose entrypoint.
 
 | Service | Port | Role |
 |---|---|---|
-| Gateway (NGINX) | 8080 (published to localhost only) | Public API entry; routes `/api/v1/` to Report Service |
+| Gateway (NGINX + SPA) | 8080 (published to localhost only) | Serves the UI; proxies `/api/v1/` to Report Service |
 | Report Service | 8001 (internal) | Accept report collections, orchestrate analysis over HTTP, persist results |
 | Analysis Service | 8002 (internal) | Cloudflare Workers AI BGE-small embeddings + cosine duplicate matching (stateless) |
 | PostgreSQL | 5432 (internal) | Analysis persistence for Report Service |
@@ -34,9 +34,11 @@ What Compose starts:
 2. **migrate** — one-shot `alembic upgrade head`, then exits
 3. **analysis-service** — internal only (`http://analysis-service:8002`); calls Cloudflare Workers AI
 4. **report-service** — internal only (`http://report-service:8001`)
-5. **gateway** — published at `http://127.0.0.1:8080` only; proxies `/api/v1/` to Report Service
+5. **gateway** — multi-stage build of `web/` (Vite React SPA + NGINX); published at `http://127.0.0.1:8080` only; serves the UI and proxies `/api/v1/` to Report Service
 
 Internal services use Compose DNS names on the `signalmerge` network. Report Service, Analysis Service, and PostgreSQL are not published to the host. The gateway does not expose backend `/health`, `/internal/`, or Analysis Service.
+
+Open the UI at [http://127.0.0.1:8080](http://127.0.0.1:8080). The SPA calls relative `/api/v1/analyses` URLs (no hardcoded backend host).
 
 Useful commands:
 
@@ -54,6 +56,9 @@ docker compose down -v
 ```powershell
 # Gateway health (local NGINX response; not a backend proxy)
 Invoke-RestMethod http://127.0.0.1:8080/health
+
+# SPA is served from the gateway
+Invoke-WebRequest http://127.0.0.1:8080/ | Select-Object -ExpandProperty StatusCode
 
 # Successful analysis via gateway; response includes analysis id and method=embedding
 $result = Invoke-RestMethod -Method POST http://127.0.0.1:8080/api/v1/analyses `
@@ -81,6 +86,18 @@ try {
 # Gateway must not expose internal or backend health paths:
 #   http://127.0.0.1:8080/internal/v1/analyze → 404
 ```
+
+### Frontend local development
+
+With Compose gateway already running (for `/api` proxy target):
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\web"
+npm install
+npm run dev
+```
+
+Vite proxies `/api` to `http://127.0.0.1:8080`.
 
 ## Local development (without Compose)
 
@@ -171,7 +188,9 @@ Public upstream failure mapping (via Report Service):
 ## Gateway notes
 
 - Public entry: `http://127.0.0.1:8080`
-- Routes `/api/v1/` to Report Service; all other paths return 404
+- Multi-stage image from `web/`: Node builds the SPA, NGINX serves `dist/` and proxies API
+- Config source of truth: `web/nginx.conf` (mirrored in `infra/nginx/nginx.conf`)
+- Serves the React UI at `/`; routes `/api/v1/` to Report Service; `/internal/` returns 404
 - Forwards `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`
 - `client_max_body_size 1m`; rate limit ~10 req/s per client with burst 20
 - Upstream timeouts: connect 5s, send/read 30s
