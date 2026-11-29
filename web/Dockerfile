@@ -14,7 +14,15 @@ RUN npm run build
 
 FROM nginx:1.27-alpine
 
+# Local Compose uses nginx.conf as-is. Production Compose renders
+# nginx.prod.conf.template via docker-entrypoint.prod.sh + TRUSTED_PROXY_IP.
 COPY nginx.conf /etc/nginx/nginx.conf
+COPY nginx.prod.conf.template /etc/nginx/nginx.prod.conf.template
+COPY docker-entrypoint.prod.sh /docker-entrypoint.prod.sh
+# Normalize CRLF from Windows checkouts so the shebang runs in Alpine.
+RUN sed -i 's/\r$//' /docker-entrypoint.prod.sh \
+    && chmod +x /docker-entrypoint.prod.sh
+
 COPY --from=build /app/dist /usr/share/nginx/html
 
 EXPOSE 80

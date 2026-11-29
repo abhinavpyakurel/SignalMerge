@@ -53,12 +53,12 @@ docker compose down -v
 
 ## Production Compose (external PostgreSQL)
 
-`compose.prod.yml` is standalone: no local Postgres container. Report Service reads `DATABASE_URL` for an external database. The gateway still binds **only** to `127.0.0.1:8080` until HTTPS/TLS is configured in front.
+`compose.prod.yml` is standalone: no local Postgres container. Report Service reads `DATABASE_URL` for an external database. The gateway binds **only** to `127.0.0.1:8080`; host Caddy terminates TLS and reverse-proxies to that loopback port.
 
 ```powershell
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
 Copy-Item .env.prod.example .env.prod
-# Edit .env.prod: set DATABASE_URL, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN
+# Edit .env.prod: set TRUSTED_PROXY_IP, DATABASE_URL, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN
 
 # One-off schema migration (ops profile; does not start app services)
 docker compose -f compose.prod.yml --env-file .env.prod --profile ops run --rm migrate
@@ -73,11 +73,39 @@ docker compose -f compose.prod.yml --env-file .env.prod down
 
 Notes:
 
+- `TRUSTED_PROXY_IP` is required in production (see below). Local Compose does not use it.
 - `DATABASE_URL` must be reachable from containers (managed hostname, or `host.docker.internal` for a DB on the Docker host).
 - Migrations are **not** applied on every `up`; run the `migrate` service under `--profile ops` explicitly.
 - Report Service uses a bounded SQLAlchemy pool via `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_TIMEOUT` / `DB_POOL_RECYCLE` (defaults in `.env.prod.example`).
 - Long-running services use `restart: unless-stopped`; `migrate` uses `restart: "no"`.
 - Local `docker compose` (`docker-compose.yml` + embedded Postgres) is unchanged.
+
+### Trusted proxy address on EC2
+
+Host Caddy connects to `127.0.0.1:8080`. Inside the gateway container that traffic appears from the Compose bridge **gateway** IP — not from `127.0.0.1`. NGINX must trust **only** that address for `X-Forwarded-For` / client IP (never whole private ranges, or clients can spoof IPs).
+
+Discover it after the stack is up:
+
+```bash
+# Preferred: gateway IP of the compose network attached to the gateway container
+docker inspect "$(docker compose -f compose.prod.yml --env-file .env.prod ps -q gateway)" \
+  --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
+```
+
+Put the printed value into `.env.prod` as `TRUSTED_PROXY_IP`, then recreate the gateway:
+
+```bash
+docker compose -f compose.prod.yml --env-file .env.prod up -d --force-recreate gateway
+```
+
+Confirm NGINX rendered the same address:
+
+```bash
+docker compose -f compose.prod.yml --env-file .env.prod exec gateway \
+  nginx -T 2>/dev/null | grep -E 'set_real_ip_from|real_ip_header|analysis_'
+```
+
+Re-check after Docker network recreation; the bridge gateway IP can change.
 
 ## Manual verification
 
@@ -185,9 +213,13 @@ pip install -r requirements-dev.txt
 $env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge"
 alembic upgrade head
 pytest
+
+# Production NGINX hardening (template contracts always; Docker runtime when available)
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
+pytest infra/nginx/tests
 ```
 
-Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`.
+Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`. Gateway hardening runtime tests skip when Docker is unavailable.
 
 ## API summary
 
@@ -215,12 +247,15 @@ Public upstream failure mapping (via Report Service):
 
 ## Gateway notes
 
-- Public entry: `http://127.0.0.1:8080`
+- Public entry (Compose): `http://127.0.0.1:8080` (production: host Caddy → that loopback port over HTTPS)
 - Multi-stage image from `web/`: Node builds the SPA, NGINX serves `dist/` and proxies API
-- Config source of truth: `web/nginx.conf` (mirrored in `infra/nginx/nginx.conf`)
+- Local config: `web/nginx.conf` (mirrored in `infra/nginx/nginx.conf`)
+- Production config: `web/nginx.prod.conf.template` rendered with `TRUSTED_PROXY_IP` at start (`docker-entrypoint.prod.sh`)
 - Serves the React UI at `/`; routes `/api/v1/` to Report Service; `/internal/` returns 404
 - Forwards `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`
-- `client_max_body_size 1m`; rate limit ~10 req/s per client with burst 20
+- Production real_ip: trust only `TRUSTED_PROXY_IP`; `X-Forwarded-Proto` honored only from that peer (anti-spoof)
+- `client_max_body_size 1m`; general API limit ~10 req/s per client with burst 20
+- Production `POST /api/v1/analyses`: per-IP 6 req/min and global 12 req/min → HTTP 429
 - Upstream timeouts: connect 5s, send/read 30s
 
 ## Persistence notes (Report Service)

@@ -79,7 +79,12 @@ services:
     build:
       context: ./web
       dockerfile: Dockerfile
-    # Loopback only until TLS termination / HTTPS is configured in front.
+    # Host Caddy terminates TLS and proxies to loopback; NGINX trusts only
+    # TRUSTED_PROXY_IP (Docker-side address of that host proxy) for real_ip.
+    entrypoint: ["/docker-entrypoint.prod.sh"]
+    environment:
+      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:?TRUSTED_PROXY_IP is required}
+    # Loopback only — Caddy on the host is the public HTTPS entrypoint.
     ports:
       - "127.0.0.1:8080:80"
     depends_on:
