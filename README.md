@@ -51,6 +51,34 @@ docker compose down
 docker compose down -v
 ```
 
+## Production Compose (external PostgreSQL)
+
+`compose.prod.yml` is standalone: no local Postgres container. Report Service reads `DATABASE_URL` for an external database. The gateway still binds **only** to `127.0.0.1:8080` until HTTPS/TLS is configured in front.
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
+Copy-Item .env.prod.example .env.prod
+# Edit .env.prod: set DATABASE_URL, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN
+
+# One-off schema migration (ops profile; does not start app services)
+docker compose -f compose.prod.yml --env-file .env.prod --profile ops run --rm migrate
+
+# Start app stack (analysis-service, report-service, gateway)
+docker compose -f compose.prod.yml --env-file .env.prod up --build -d
+
+docker compose -f compose.prod.yml --env-file .env.prod ps
+docker compose -f compose.prod.yml --env-file .env.prod logs -f gateway
+docker compose -f compose.prod.yml --env-file .env.prod down
+```
+
+Notes:
+
+- `DATABASE_URL` must be reachable from containers (managed hostname, or `host.docker.internal` for a DB on the Docker host).
+- Migrations are **not** applied on every `up`; run the `migrate` service under `--profile ops` explicitly.
+- Report Service uses a bounded SQLAlchemy pool via `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_TIMEOUT` / `DB_POOL_RECYCLE` (defaults in `.env.prod.example`).
+- Long-running services use `restart: unless-stopped`; `migrate` uses `restart: "no"`.
+- Local `docker compose` (`docker-compose.yml` + embedded Postgres) is unchanged.
+
 ## Manual verification
 
 ```powershell
@@ -202,4 +230,6 @@ Public upstream failure mapping (via Report Service):
 - Statuses: `pending`, `completed`, `failed`
 - DB transactions are committed before/after upstream HTTP calls (never held open across them)
 - Original report payloads are not stored; `result` holds analysis output only (`method` is `embedding`)
-- Migrations run as the Compose `migrate` one-shot service before Report Service starts
+- Connection pool is bounded (`pool_size` + `max_overflow`, with `pool_pre_ping` and `pool_recycle`)
+- Local Compose: `migrate` runs automatically before Report Service starts
+- Production Compose: run `migrate` explicitly via `--profile ops` against external `DATABASE_URL`

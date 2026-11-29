@@ -1,0 +1,107 @@
+# Production Compose — external PostgreSQL only (no local postgres container).
+# Usage: docker compose -f compose.prod.yml --env-file .env.prod ...
+#
+# Migrations are intentionally NOT run on every up. Apply them with the ops profile:
+#   docker compose -f compose.prod.yml --env-file .env.prod --profile ops run --rm migrate
+
+services:
+  migrate:
+    profiles: ["ops"]
+    build:
+      context: ./services/report_service
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+    restart: "no"
+    networks:
+      - signalmerge
+
+  analysis-service:
+    build:
+      context: ./services/analysis_service
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID is required}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-@cf/baai/bge-small-en-v1.5}
+      SIMILARITY_THRESHOLD: ${SIMILARITY_THRESHOLD:-0.85}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-50}
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - signalmerge
+
+  report-service:
+    build:
+      context: ./services/report_service
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      ANALYSIS_SERVICE_URL: http://analysis-service:8002
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-5}
+      DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+      DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-1800}
+    depends_on:
+      analysis-service:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - signalmerge
+
+  gateway:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    # Loopback only until TLS termination / HTTPS is configured in front.
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      report-service:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "--spider",
+          "http://127.0.0.1/health",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - signalmerge
+
+networks:
+  signalmerge:
+    driver: bridge
