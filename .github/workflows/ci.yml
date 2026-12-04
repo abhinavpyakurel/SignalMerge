@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  analysis-service:
+    name: Analysis Service
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/analysis_service
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/analysis_service/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests
+        env:
+          # Keep CI offline: never opt into live Cloudflare inference.
+          RUN_EMBEDDING_SMOKE: "0"
+        run: pytest -m "not smoke"
+
+  report-service:
+    name: Report Service
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/report_service
+    services:
+      postgres:
+        image: postgres:16.6
+        env:
+          POSTGRES_USER: signalmerge
+          POSTGRES_PASSWORD: signalmerge
+          POSTGRES_DB: signalmerge
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U signalmerge -d signalmerge"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge
+      ANALYSIS_SERVICE_URL: http://127.0.0.1:8002
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/report_service/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Apply migrations
+        run: alembic upgrade head
+
+      - name: Run tests
+        run: pytest
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck and build
+        run: npm run build
+
+  gateway:
+    name: Gateway
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: pip install pytest==8.4.2
+
+      - name: Run NGINX hardening tests
+        run: pytest infra/nginx/tests
+
+  docker-build:
+    name: Docker Builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Analysis Service image
+        run: docker build -t signalmerge-analysis:ci ./services/analysis_service
+
+      - name: Build Report Service image
+        run: docker build -t signalmerge-report:ci ./services/report_service
+
+      - name: Build Gateway image
+        run: docker build -t signalmerge-gateway:ci ./web
+
+  ci:
+    name: CI
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - analysis-service
+      - report-service
+      - frontend
+      - gateway
+      - docker-build
+    steps:
+      - name: Require all jobs to succeed
+        run: |
+          results=(
+            "${{ needs.analysis-service.result }}"
+            "${{ needs.report-service.result }}"
+            "${{ needs.frontend.result }}"
+            "${{ needs.gateway.result }}"
+            "${{ needs.docker-build.result }}"
+          )
+          for result in "${results[@]}"; do
+            echo "job result: ${result}"
+            if [[ "${result}" != "success" ]]; then
+              exit 1
+            fi
+          done
