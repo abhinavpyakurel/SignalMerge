@@ -5,3 +5,8 @@ dist
 .DS_Store
 .env
 .env.*
+**/.aws/
+**/*.pem
+**/*.key
+**/credentials*
+**/secrets*

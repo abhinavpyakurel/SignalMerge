@@ -221,6 +221,63 @@ pytest infra/nginx/tests
 
 Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`. Gateway hardening runtime tests skip when Docker is unavailable.
 
+## CI and GHCR images
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on pull requests and pushes to `main`, and can be started manually (`workflow_dispatch`).
+
+PR / every run:
+
+1. Analysis Service unit tests (no live Cloudflare; `pytest -m "not smoke"`)
+2. Report Service tests against ephemeral Postgres 16.6
+3. Frontend `oxlint` + production build
+4. Gateway NGINX hardening tests
+5. Docker image build checks (analysis, report, gateway)
+
+Publish to GHCR (`publish-ghcr` job) runs only after those checks pass, and only when `github.ref` is `refs/heads/main` for:
+
+- pushes to `main`, or
+- manual `workflow_dispatch` selecting the `main` branch
+
+It builds four `linux/amd64` images, smoke-tests the loaded artifacts (`/health` plus migrate `alembic upgrade head`), then pushes **those same images** tagged with the full commit SHA:
+
+| Image | Reference |
+|---|---|
+| Analysis Service | `ghcr.io/<owner>/<repo>/analysis-service:<full-sha>` |
+| Report Service | `ghcr.io/<owner>/<repo>/report-service:<full-sha>` |
+| Migrate (same Dockerfile as report) | `ghcr.io/<owner>/<repo>/migrate:<full-sha>` |
+| Gateway | `ghcr.io/<owner>/<repo>/gateway:<full-sha>` |
+
+Auth uses `GITHUB_TOKEN` with `contents: read` by default and `packages: write` only on the publish job. Build contexts exclude `.env*` / credential paths via `.dockerignore`; no secret build-args. Digests are written to the job summary. EC2 deployment is not part of this workflow yet.
+
+### Verify a published build
+
+```powershell
+# After a green main push / manual workflow, copy the SHA from the Actions run
+$sha = "<full-commit-sha>"
+$owner = "abhinavpyakurel"
+$repo = "signalmerge"   # GHCR names are lowercase
+
+# Optional: authenticate for private packages
+# echo $env:GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
+
+docker pull "ghcr.io/$owner/$repo/analysis-service:$sha"
+docker pull "ghcr.io/$owner/$repo/report-service:$sha"
+docker pull "ghcr.io/$owner/$repo/migrate:$sha"
+docker pull "ghcr.io/$owner/$repo/gateway:$sha"
+
+# Confirm digest matches the Actions job summary
+docker image inspect --format '{{index .RepoDigests 0}}' "ghcr.io/$owner/$repo/gateway:$sha"
+
+# Quick health smoke (placeholder Cloudflare values; no live inference required for /health)
+docker run --rm -p 18002:8002 `
+  -e CLOUDFLARE_ACCOUNT_ID=ci-placeholder `
+  -e CLOUDFLARE_API_TOKEN=ci-placeholder `
+  "ghcr.io/$owner/$repo/analysis-service:$sha"
+# then: Invoke-RestMethod http://127.0.0.1:18002/health
+```
+
+Also confirm in the GitHub Actions run that **Publish GHCR** listed digests for all four images and that Packages shows the four tags for that commit.
+
 ## API summary
 
 - `GET /health` — gateway (Compose public); each service also has its own internal `/health`
