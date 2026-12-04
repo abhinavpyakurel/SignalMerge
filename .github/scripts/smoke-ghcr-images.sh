@@ -70,7 +70,9 @@ docker run -d --name "${ANALYSIS}" --network "${NETWORK}" -p 18002:8002 \
 wait_http "http://127.0.0.1:18002/health" "analysis-service"
 
 echo "Smoke: report-service /health"
-docker run -d --name "${REPORT}" --network "${NETWORK}" -p 18001:8001 \
+# Alias must match gateway nginx upstream host (report-service:8001).
+docker run -d --name "${REPORT}" --network "${NETWORK}" --network-alias report-service \
+  -p 18001:8001 \
   -e APP_ENV=production \
   -e ANALYSIS_SERVICE_URL="http://${ANALYSIS}:8002" \
   -e DATABASE_URL="${PG_URL}" \
