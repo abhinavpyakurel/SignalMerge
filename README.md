@@ -1,0 +1,270 @@
+# SignalMerge
+
+AI-powered duplicate report detection (learning project). Two FastAPI microservices under `services/`, a React SPA under `web/`, PostgreSQL for Report Service persistence, and an NGINX gateway as the only public Compose entrypoint.
+
+| Service | Port | Role |
+|---|---|---|
+| Gateway (NGINX + SPA) | 8080 (published to localhost only) | Serves the UI; proxies `/api/v1/` to Report Service |
+| Report Service | 8001 (internal) | Accept report collections, orchestrate analysis over HTTP, persist results |
+| Analysis Service | 8002 (internal) | Cloudflare Workers AI BGE-small embeddings + cosine duplicate matching (stateless) |
+| PostgreSQL | 5432 (internal) | Analysis persistence for Report Service |
+
+Matching method is `embedding` (BGE-small cosine similarity). There is no silent fallback to exact-text matching.
+
+## Prerequisites
+
+- Docker Desktop / Docker Engine with Compose v2
+- Windows PowerShell (or any shell that can run `docker compose`)
+- Cloudflare Workers AI credentials (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`)
+
+## Docker Compose startup (recommended)
+
+From the repository root:
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
+Copy-Item .env.example .env
+# Edit .env and set CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN
+docker compose up --build -d
+```
+
+What Compose starts:
+
+1. **postgres** — healthy before dependents start; data in volume `postgres_data`
+2. **migrate** — one-shot `alembic upgrade head`, then exits
+3. **analysis-service** — internal only (`http://analysis-service:8002`); calls Cloudflare Workers AI
+4. **report-service** — internal only (`http://report-service:8001`)
+5. **gateway** — multi-stage build of `web/` (Vite React SPA + NGINX); published at `http://127.0.0.1:8080` only; serves the UI and proxies `/api/v1/` to Report Service
+
+Internal services use Compose DNS names on the `signalmerge` network. Report Service, Analysis Service, and PostgreSQL are not published to the host. The gateway does not expose backend `/health`, `/internal/`, or Analysis Service.
+
+Open the UI at [http://127.0.0.1:8080](http://127.0.0.1:8080). The SPA calls relative `/api/v1/analyses` URLs (no hardcoded backend host).
+
+Useful commands:
+
+```powershell
+docker compose ps
+docker compose logs -f gateway
+docker compose logs -f analysis-service
+docker compose down
+# wipe DB volume as well:
+docker compose down -v
+```
+
+## Production Compose (external PostgreSQL)
+
+`compose.prod.yml` is standalone: no local Postgres container. Report Service reads `DATABASE_URL` for an external database. The gateway binds **only** to `127.0.0.1:8080`; host Caddy terminates TLS and reverse-proxies to that loopback port.
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
+Copy-Item .env.prod.example .env.prod
+# Edit .env.prod: set TRUSTED_PROXY_IP, DATABASE_URL, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN
+
+# One-off schema migration (ops profile; does not start app services)
+docker compose -f compose.prod.yml --env-file .env.prod --profile ops run --rm migrate
+
+# Start app stack (analysis-service, report-service, gateway)
+docker compose -f compose.prod.yml --env-file .env.prod up --build -d
+
+docker compose -f compose.prod.yml --env-file .env.prod ps
+docker compose -f compose.prod.yml --env-file .env.prod logs -f gateway
+docker compose -f compose.prod.yml --env-file .env.prod down
+```
+
+Notes:
+
+- `TRUSTED_PROXY_IP` is required in production (see below). Local Compose does not use it.
+- `DATABASE_URL` must be reachable from containers (managed hostname, or `host.docker.internal` for a DB on the Docker host).
+- Migrations are **not** applied on every `up`; run the `migrate` service under `--profile ops` explicitly.
+- Report Service uses a bounded SQLAlchemy pool via `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_TIMEOUT` / `DB_POOL_RECYCLE` (defaults in `.env.prod.example`).
+- Long-running services use `restart: unless-stopped`; `migrate` uses `restart: "no"`.
+- Local `docker compose` (`docker-compose.yml` + embedded Postgres) is unchanged.
+
+### Trusted proxy address on EC2
+
+Host Caddy connects to `127.0.0.1:8080`. Inside the gateway container that traffic appears from the Compose bridge **gateway** IP — not from `127.0.0.1`. NGINX must trust **only** that address for `X-Forwarded-For` / client IP (never whole private ranges, or clients can spoof IPs).
+
+Discover it after the stack is up:
+
+```bash
+# Preferred: gateway IP of the compose network attached to the gateway container
+docker inspect "$(docker compose -f compose.prod.yml --env-file .env.prod ps -q gateway)" \
+  --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
+```
+
+Put the printed value into `.env.prod` as `TRUSTED_PROXY_IP`, then recreate the gateway:
+
+```bash
+docker compose -f compose.prod.yml --env-file .env.prod up -d --force-recreate gateway
+```
+
+Confirm NGINX rendered the same address:
+
+```bash
+docker compose -f compose.prod.yml --env-file .env.prod exec gateway \
+  nginx -T 2>/dev/null | grep -E 'set_real_ip_from|real_ip_header|analysis_'
+```
+
+Re-check after Docker network recreation; the bridge gateway IP can change.
+
+## Manual verification
+
+```powershell
+# Gateway health (local NGINX response; not a backend proxy)
+Invoke-RestMethod http://127.0.0.1:8080/health
+
+# SPA is served from the gateway
+Invoke-WebRequest http://127.0.0.1:8080/ | Select-Object -ExpandProperty StatusCode
+
+# Successful analysis via gateway; response includes analysis id and method=embedding
+$result = Invoke-RestMethod -Method POST http://127.0.0.1:8080/api/v1/analyses `
+  -ContentType "application/json" `
+  -Body '{"reports":[{"id":"1","text":"The payment server is down"},{"id":"2","text":"Payment server outage right now"},{"id":"3","text":"I cannot reset my password"}]}'
+$result
+$result.id
+$result.result.method
+
+# Fetch persisted non-sensitive result
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/analyses/$($result.id)"
+
+# Invalid input (expect 422)
+try {
+  Invoke-RestMethod -Method POST http://127.0.0.1:8080/api/v1/analyses `
+    -ContentType "application/json" `
+    -Body '{"reports":[{"id":"1","text":"only-one"}]}'
+} catch {
+  $_.Exception.Response.StatusCode.value__
+}
+
+# Isolation checks (expect connection refused / unreachable)
+# Report Service, Analysis Service, and Postgres are not published:
+#   http://127.0.0.1:8001  http://127.0.0.1:8002  localhost:5432
+# Gateway must not expose internal or backend health paths:
+#   http://127.0.0.1:8080/internal/v1/analyze → 404
+```
+
+### Frontend local development
+
+With Compose gateway already running (for `/api` proxy target):
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\web"
+npm install
+npm run dev
+```
+
+Vite proxies `/api` to `http://127.0.0.1:8080`.
+
+## Local development (without Compose)
+
+### PostgreSQL
+
+```powershell
+docker run --name signalmerge-postgres `
+  -e POSTGRES_USER=signalmerge `
+  -e POSTGRES_PASSWORD=signalmerge `
+  -e POSTGRES_DB=signalmerge `
+  -p 5432:5432 `
+  -d postgres:16.6
+```
+
+### Analysis Service (port 8002)
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\analysis_service"
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+$env:CLOUDFLARE_ACCOUNT_ID = "<account-id>"
+$env:CLOUDFLARE_API_TOKEN = "<api-token>"
+$env:EMBEDDING_MODEL = "@cf/baai/bge-small-en-v1.5"
+$env:SIMILARITY_THRESHOLD = "0.85"
+uvicorn app.main:app --host 127.0.0.1 --port 8002
+```
+
+### Report Service (port 8001)
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\report_service"
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+$env:ANALYSIS_SERVICE_URL = "http://127.0.0.1:8002"
+$env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge"
+alembic upgrade head
+uvicorn app.main:app --host 127.0.0.1 --port 8001
+```
+
+## Automated tests
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\analysis_service"
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+pytest
+# Opt-in real Cloudflare inference smoke (never runs by default):
+$env:RUN_EMBEDDING_SMOKE = "1"
+# credentials already in environment / .env
+pytest -m smoke
+
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge\services\report_service"
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+$env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432/signalmerge"
+alembic upgrade head
+pytest
+
+# Production NGINX hardening (template contracts always; Docker runtime when available)
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
+pytest infra/nginx/tests
+```
+
+Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`. Gateway hardening runtime tests skip when Docker is unavailable.
+
+## API summary
+
+- `GET /health` — gateway (Compose public); each service also has its own internal `/health`
+- `POST /api/v1/analyses` — Report Service via gateway (validate, persist pending → call Analysis Service → completed/failed)
+- `GET /api/v1/analyses/{id}` — Report Service via gateway (unguessable UUID; non-sensitive fields only)
+- `POST /internal/v1/analyze` — Analysis Service (internal only; not routed by the gateway)
+
+Reports: 2–50 items; each `text` nonempty after trim, max 500 characters.
+
+Public upstream failure mapping (via Report Service):
+
+- `503` — Cloudflare quota / rate-limit exhaustion (or Analysis unavailable)
+- `504` — embedding / analysis timeout
+- `502` — invalid embeddings or unexpected Analysis Service response
+
+## Matching notes (Analysis Service)
+
+- Model: `@cf/baai/bge-small-en-v1.5` (384-d) via Cloudflare Workers AI REST API
+- Inputs are sent in HTTPX batches (`EMBEDDING_BATCH_SIZE`, default 50)
+- Duplicate groups use cosine similarity >= `SIMILARITY_THRESHOLD` (default 0.85) with union-find
+- **Transitive grouping:** if A~B and B~C meet the threshold, A and C share a group even when A~C is below the threshold
+- Embeddings must be finite and nonzero; batch counts must match input size
+- Failures never fall back to exact-text matching
+
+## Gateway notes
+
+- Public entry (Compose): `http://127.0.0.1:8080` (production: host Caddy → that loopback port over HTTPS)
+- Multi-stage image from `web/`: Node builds the SPA, NGINX serves `dist/` and proxies API
+- Local config: `web/nginx.conf` (mirrored in `infra/nginx/nginx.conf`)
+- Production config: `web/nginx.prod.conf.template` rendered with `TRUSTED_PROXY_IP` at start (`docker-entrypoint.prod.sh`)
+- Serves the React UI at `/`; routes `/api/v1/` to Report Service; `/internal/` returns 404
+- Forwards `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`
+- Production real_ip: trust only `TRUSTED_PROXY_IP`; `X-Forwarded-Proto` honored only from that peer (anti-spoof)
+- `client_max_body_size 1m`; general API limit ~10 req/s per client with burst 20
+- Production `POST /api/v1/analyses`: per-IP 6 req/min and global 12 req/min → HTTP 429
+- Upstream timeouts: connect 5s, send/read 30s
+
+## Persistence notes (Report Service)
+
+- Stack: SQLAlchemy 2 + Psycopg 3 + Alembic
+- Table `analyses`: `id` (UUID), `status`, `report_count`, `result` (JSONB), `created_at`, `updated_at`
+- Statuses: `pending`, `completed`, `failed`
+- DB transactions are committed before/after upstream HTTP calls (never held open across them)
+- Original report payloads are not stored; `result` holds analysis output only (`method` is `embedding`)
+- Connection pool is bounded (`pool_size` + `max_overflow`, with `pool_pre_ping` and `pool_recycle`)
+- Local Compose: `migrate` runs automatically before Report Service starts
+- Production Compose: run `migrate` explicitly via `--profile ops` against external `DATABASE_URL`

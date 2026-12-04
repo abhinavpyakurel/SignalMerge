@@ -1,0 +1,6 @@
+id,report_text,category
+r1,The payment server is down and customers cannot check out.,payments
+r2,Payment server outage right now — checkout is failing for everyone.,payments
+r3,I cannot reset my password; the reset email never arrives.,auth
+r4,Password reset emails are not being delivered to users.,auth
+r5,The mobile app crashes when opening the order history screen.,mobile
