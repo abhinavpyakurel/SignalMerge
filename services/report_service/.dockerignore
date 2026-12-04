@@ -12,6 +12,11 @@ __pycache__/
 .env
 .env.*
 !.env.example
+**/.aws/
+**/*.pem
+**/*.key
+**/credentials*
+**/secrets*
 tests/
 *.md
 .vscode/
