@@ -1,0 +1,110 @@
+# Release Compose — pinned GHCR digests only (no local builds).
+# Usage:
+#   docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release ...
+#
+# IMAGE_* values are full digest references from the Publish GHCR job summary:
+#   ghcr.io/<owner>/<repo>/<name>@sha256:<digest>
+# Runtime secrets and pool settings stay in .env.prod (same as compose.prod.yml).
+#
+# Migrations are intentionally NOT run on every up. Apply them with the ops profile:
+#   docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release \
+#     --profile ops run --rm migrate
+
+services:
+  migrate:
+    profiles: ["ops"]
+    image: ${IMAGE_MIGRATE:?IMAGE_MIGRATE is required}
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+    restart: "no"
+    networks:
+      - signalmerge
+
+  analysis-service:
+    image: ${IMAGE_ANALYSIS:?IMAGE_ANALYSIS is required}
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID is required}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-@cf/baai/bge-small-en-v1.5}
+      SIMILARITY_THRESHOLD: ${SIMILARITY_THRESHOLD:-0.85}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-50}
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - signalmerge
+
+  report-service:
+    image: ${IMAGE_REPORT:?IMAGE_REPORT is required}
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      ANALYSIS_SERVICE_URL: http://analysis-service:8002
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-5}
+      DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+      DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-1800}
+    depends_on:
+      analysis-service:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - signalmerge
+
+  gateway:
+    image: ${IMAGE_GATEWAY:?IMAGE_GATEWAY is required}
+    # Host Caddy terminates TLS and proxies to loopback; NGINX trusts only
+    # TRUSTED_PROXY_IP (Docker-side address of that host proxy) for real_ip.
+    entrypoint: ["/docker-entrypoint.prod.sh"]
+    environment:
+      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:?TRUSTED_PROXY_IP is required}
+    # Loopback only — Caddy on the host is the public HTTPS entrypoint.
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      report-service:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "--spider",
+          "http://127.0.0.1/health",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - signalmerge
+
+networks:
+  signalmerge:
+    driver: bridge

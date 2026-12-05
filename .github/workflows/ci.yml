@@ -130,8 +130,8 @@ jobs:
       - name: Install pytest
         run: pip install pytest==8.4.2
 
-      - name: Run NGINX hardening tests
-        run: pytest infra/nginx/tests
+      - name: Run NGINX and Compose config tests
+        run: pytest infra/nginx/tests infra/compose/tests
 
   docker-build:
     name: Docker Builds
