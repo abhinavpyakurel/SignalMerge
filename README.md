@@ -80,6 +80,68 @@ Notes:
 - Long-running services use `restart: unless-stopped`; `migrate` uses `restart: "no"`.
 - Local `docker compose` (`docker-compose.yml` + embedded Postgres) is unchanged.
 
+## Release Compose (GHCR digest pins)
+
+`compose.release.yml` is the production runtime contract with **no `build:` directives**. It pulls the four published GHCR images by digest from `.env.release`. Runtime secrets stay in `.env.prod`. Existing `docker-compose.yml` and `compose.prod.yml` are unchanged; this file is for manual digest-pinned deploys only (no automated deployment yet).
+
+```powershell
+cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
+Copy-Item .env.release.example .env.release
+# Edit .env.release: set IMAGE_ANALYSIS / IMAGE_REPORT / IMAGE_MIGRATE / IMAGE_GATEWAY
+# to full ghcr.io/...@sha256:... values from the Publish GHCR job summary.
+# Ensure .env.prod already has TRUSTED_PROXY_IP, DATABASE_URL, Cloudflare credentials.
+```
+
+### Manual pull
+
+```powershell
+# Log in when packages are private
+# echo $env:GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
+
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release pull
+```
+
+### Deploy
+
+```powershell
+# One-off schema migration (ops profile; does not start app services)
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release `
+  --profile ops run --rm migrate
+
+# Start app stack from pinned digests (never --build)
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release up -d
+```
+
+### Verify
+
+```powershell
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release ps
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release logs -f gateway
+
+# Confirm running containers match the digests in .env.release
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release images
+Invoke-RestMethod http://127.0.0.1:8080/health
+```
+
+Also run the checks in [Manual verification](#manual-verification) against the gateway.
+
+### Rollback
+
+Keep the previous `.env.release` (or restore digests from an earlier Actions summary), then:
+
+```powershell
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release pull
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release up -d
+# Re-run migrate only if the rolled-back revision requires a different schema;
+# prefer forward fixes when migrations are not safely reversible.
+```
+
+Notes:
+
+- Image values must be digest references (`...@sha256:...`), not moving tags alone.
+- Do not use `up --build` with `compose.release.yml`; builds belong to `compose.prod.yml` / CI.
+- Networking (bridge `signalmerge`), loopback `127.0.0.1:8080`, required secrets, health checks, `ops` migrate profile, and gateway `TRUSTED_PROXY_IP` entrypoint match production Compose.
+
 ### Trusted proxy address on EC2
 
 Host Caddy connects to `127.0.0.1:8080`. Inside the gateway container that traffic appears from the Compose bridge **gateway** IP — not from `127.0.0.1`. NGINX must trust **only** that address for `X-Forwarded-For` / client IP (never whole private ranges, or clients can spoof IPs).
@@ -214,9 +276,10 @@ $env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432
 alembic upgrade head
 pytest
 
-# Production NGINX hardening (template contracts always; Docker runtime when available)
+# Production NGINX hardening + release Compose contracts
+# (template/config always; Docker runtime when available)
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
-pytest infra/nginx/tests
+pytest infra/nginx/tests infra/compose/tests
 ```
 
 Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`. Gateway hardening runtime tests skip when Docker is unavailable.
@@ -230,7 +293,7 @@ PR / every run:
 1. Analysis Service unit tests (no live Cloudflare; `pytest -m "not smoke"`)
 2. Report Service tests against ephemeral Postgres 16.6
 3. Frontend `oxlint` + production build
-4. Gateway NGINX hardening tests
+4. Gateway NGINX hardening and Compose release config tests
 5. Docker image build checks (analysis, report, gateway)
 
 Publish to GHCR (`publish-ghcr` job) runs only after those checks pass, and only when `github.ref` is `refs/heads/main` for:
@@ -276,7 +339,7 @@ docker run --rm -p 18002:8002 `
 # then: Invoke-RestMethod http://127.0.0.1:18002/health
 ```
 
-Also confirm in the GitHub Actions run that **Publish GHCR** listed digests for all four images and that Packages shows the four tags for that commit.
+Also confirm in the GitHub Actions run that **Publish GHCR** listed digests for all four images and that Packages shows the four tags for that commit. Copy those digests into `.env.release` for [Release Compose](#release-compose-ghcr-digest-pins) deploys.
 
 ## API summary
 
