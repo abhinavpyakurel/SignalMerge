@@ -276,9 +276,10 @@ $env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432
 alembic upgrade head
 pytest
 
-# Production NGINX hardening (template contracts always; Docker runtime when available)
+# Production NGINX hardening + release Compose contracts
+# (template/config always; Docker runtime when available)
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
-pytest infra/nginx/tests
+pytest infra/nginx/tests infra/compose/tests
 ```
 
 Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`. Gateway hardening runtime tests skip when Docker is unavailable.
