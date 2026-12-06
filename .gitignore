@@ -4,6 +4,9 @@
 !.env.prod.example
 !.env.release.example
 
+# Generated CI release manifest (attached to GitHub Releases; not committed).
+/release.json
+
 
 .venv/
 venv/

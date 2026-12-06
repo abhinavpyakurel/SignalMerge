@@ -9,9 +9,10 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Cancel superseding PR runs; never cancel main (protects in-flight GHCR + Release publish).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Least privilege by default; publish job elevates packages:write only.
+# Least privilege by default; publish job elevates packages:write + contents:write only.
 permissions:
   contents: read
 
@@ -130,8 +131,8 @@ jobs:
       - name: Install pytest
         run: pip install pytest==8.4.2
 
-      - name: Run NGINX and Compose config tests
-        run: pytest infra/nginx/tests infra/compose/tests
+      - name: Run NGINX, Compose, and release config tests
+        run: pytest infra/nginx/tests infra/compose/tests infra/release/tests
 
   docker-build:
     name: Docker Builds
@@ -190,8 +191,13 @@ jobs:
         github.event_name == 'push'
         || github.event_name == 'workflow_dispatch'
       )
+    # Serialize publishes so two main runs cannot promote releases concurrently.
+    concurrency:
+      group: signalmerge-publish-ghcr
+      cancel-in-progress: false
     permissions:
-      contents: read
+      # contents:write only for creating the versioned GitHub Release + attaching release.json.
+      contents: write
       packages: write
     env:
       REGISTRY: ghcr.io
@@ -284,6 +290,7 @@ jobs:
           docker push "${{ steps.images.outputs.gateway }}"
 
       - name: Record image digests
+        id: digests
         run: |
           summary="${RUNNER_TEMP}/ghcr-digests.md"
           {
@@ -301,14 +308,101 @@ jobs:
           do
             name="${image%:*}"
             tag="${image##*:}"
+            short="${name##*/}"
             digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${image}" | awk -F@ '{print $2}')"
-            if [[ -z "${digest}" ]]; then
-              echo "Missing digest for ${image}" >&2
+            if [[ -z "${digest}" || "${digest}" != sha256:* ]]; then
+              echo "Missing or invalid digest for ${image}" >&2
               exit 1
             fi
             echo "| \`${name}\` | \`${tag}\` | \`${digest}\` |" >> "${summary}"
-            echo "${name##*/}=${digest}" >> "${GITHUB_OUTPUT}"
+            echo "${short}=${digest}" >> "${GITHUB_OUTPUT}"
+          done
+
+          for required in analysis-service report-service migrate gateway; do
+            if ! grep -q "^${required}=" "${GITHUB_OUTPUT}"; then
+              echo "Digest output missing for ${required}" >&2
+              exit 1
+            fi
           done
 
           cat "${summary}" >> "${GITHUB_STEP_SUMMARY}"
           cat "${summary}"
+
+      - name: Guard against stale main tip
+        id: tip
+        run: |
+          git fetch --depth=1 origin main
+          tip="$(git rev-parse origin/main)"
+          {
+            echo "tip=${tip}"
+          } >> "${GITHUB_OUTPUT}"
+          if [[ "${tip}" != "${GITHUB_SHA}" ]]; then
+            echo "stale=true" >> "${GITHUB_OUTPUT}"
+            {
+              echo "## Release promotion skipped (stale)"
+              echo ""
+              echo "Workflow SHA \`${GITHUB_SHA}\` is not current \`origin/main\` tip (\`${tip}\`)."
+              echo "GHCR images for this SHA were pushed; no GitHub Release was created."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "Skipping GitHub Release: ${GITHUB_SHA} is not origin/main tip (${tip})"
+          else
+            echo "stale=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Write release.json manifest
+        if: steps.tip.outputs.stale != 'true'
+        env:
+          IMAGE_PREFIX: ${{ steps.images.outputs.prefix }}
+          DIGEST_ANALYSIS: ${{ steps.digests.outputs.analysis-service }}
+          DIGEST_REPORT: ${{ steps.digests.outputs.report-service }}
+          DIGEST_MIGRATE: ${{ steps.digests.outputs.migrate }}
+          DIGEST_GATEWAY: ${{ steps.digests.outputs.gateway }}
+        run: |
+          test -n "${DIGEST_ANALYSIS}"
+          test -n "${DIGEST_REPORT}"
+          test -n "${DIGEST_MIGRATE}"
+          test -n "${DIGEST_GATEWAY}"
+          python3 .github/scripts/write-release-manifest.py \
+            --git-sha "${GITHUB_SHA}" \
+            --image-prefix "${IMAGE_PREFIX}" \
+            --analysis-digest "${DIGEST_ANALYSIS}" \
+            --report-digest "${DIGEST_REPORT}" \
+            --migrate-digest "${DIGEST_MIGRATE}" \
+            --gateway-digest "${DIGEST_GATEWAY}" \
+            --output "${RUNNER_TEMP}/release.json"
+          python3 .github/scripts/write-release-manifest.py \
+            --output "${RUNNER_TEMP}/release.json" \
+            --validate-only
+          {
+            echo "## release.json"
+            echo ""
+            echo '```json'
+            cat "${RUNNER_TEMP}/release.json"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Publish versioned GitHub Release
+        if: steps.tip.outputs.stale != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="release-${GITHUB_SHA}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "GitHub Release ${tag} already exists; leaving it unchanged."
+            exit 0
+          fi
+          notes="$(mktemp)"
+          {
+            echo "SignalMerge release for commit \`${GITHUB_SHA}\`."
+            echo ""
+            echo "Images are pinned by digest in the attached \`release.json\` manifest."
+            echo "GHCR tags use the same full commit SHA."
+            echo ""
+            echo "This release does not deploy. Use \`compose.release.yml\` manually with digests from \`release.json\`."
+          } > "${notes}"
+          gh release create "${tag}" \
+            "${RUNNER_TEMP}/release.json#release.json" \
+            --title "Release ${GITHUB_SHA}" \
+            --notes-file "${notes}" \
+            --target "${GITHUB_SHA}" \
+            --latest=true

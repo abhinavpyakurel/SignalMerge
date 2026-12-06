@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "release_tag": "release-0123456789abcdef0123456789abcdef01234567",
+  "git_sha": "0123456789abcdef0123456789abcdef01234567",
+  "images": {
+    "analysis-service": {
+      "repository": "ghcr.io/example/signalmerge/analysis-service",
+      "tag": "0123456789abcdef0123456789abcdef01234567",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reference": "ghcr.io/example/signalmerge/analysis-service@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "report-service": {
+      "repository": "ghcr.io/example/signalmerge/report-service",
+      "tag": "0123456789abcdef0123456789abcdef01234567",
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "reference": "ghcr.io/example/signalmerge/report-service@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "migrate": {
+      "repository": "ghcr.io/example/signalmerge/migrate",
+      "tag": "0123456789abcdef0123456789abcdef01234567",
+      "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "reference": "ghcr.io/example/signalmerge/migrate@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "gateway": {
+      "repository": "ghcr.io/example/signalmerge/gateway",
+      "tag": "0123456789abcdef0123456789abcdef01234567",
+      "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "reference": "ghcr.io/example/signalmerge/gateway@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  }
+}
