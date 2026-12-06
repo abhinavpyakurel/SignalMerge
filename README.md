@@ -88,7 +88,7 @@ Notes:
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
 Copy-Item .env.release.example .env.release
 # Edit .env.release: set IMAGE_ANALYSIS / IMAGE_REPORT / IMAGE_MIGRATE / IMAGE_GATEWAY
-# to full ghcr.io/...@sha256:... values from the Publish GHCR job summary.
+# to full ghcr.io/...@sha256:... values from release.json (GitHub Release) or the job summary.
 # Ensure .env.prod already has TRUSTED_PROXY_IP, DATABASE_URL, Cloudflare credentials.
 ```
 
@@ -276,10 +276,10 @@ $env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432
 alembic upgrade head
 pytest
 
-# Production NGINX hardening + release Compose contracts
+# Production NGINX hardening + release Compose / release.json contracts
 # (template/config always; Docker runtime when available)
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
-pytest infra/nginx/tests infra/compose/tests
+pytest infra/nginx/tests infra/compose/tests infra/release/tests
 ```
 
 Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`. Gateway hardening runtime tests skip when Docker is unavailable.
@@ -293,7 +293,7 @@ PR / every run:
 1. Analysis Service unit tests (no live Cloudflare; `pytest -m "not smoke"`)
 2. Report Service tests against ephemeral Postgres 16.6
 3. Frontend `oxlint` + production build
-4. Gateway NGINX hardening and Compose release config tests
+4. Gateway NGINX hardening, Compose release, and release.json config tests
 5. Docker image build checks (analysis, report, gateway)
 
 Publish to GHCR (`publish-ghcr` job) runs only after those checks pass, and only when `github.ref` is `refs/heads/main` for:
@@ -310,7 +310,9 @@ It builds four `linux/amd64` images, smoke-tests the loaded artifacts (`/health`
 | Migrate (same Dockerfile as report) | `ghcr.io/<owner>/<repo>/migrate:<full-sha>` |
 | Gateway | `ghcr.io/<owner>/<repo>/gateway:<full-sha>` |
 
-Auth uses `GITHUB_TOKEN` with `contents: read` by default and `packages: write` only on the publish job. Build contexts exclude `.env*` / credential paths via `.dockerignore`; no secret build-args. Digests are written to the job summary. EC2 deployment is not part of this workflow yet.
+After **all four** pushes succeed and digests are recorded, the same job creates a versioned GitHub Release `release-<full-sha>` with an attached `release.json` manifest (commit SHA + exact digests for every image). Releases are created only when the workflow SHA is still the tip of `origin/main` (stale runs skip promotion). Publishes are serialized (`signalmerge-publish-ghcr`, no cancel). Workflow default permissions stay `contents: read`; the publish job elevates only `contents: write` + `packages: write`.
+
+Auth uses `GITHUB_TOKEN`. Build contexts exclude `.env*` / credential paths via `.dockerignore`; no secret build-args. Digests are written to the job summary. EC2 deployment is not part of this workflow yet.
 
 ### Verify a published build
 
@@ -328,7 +330,7 @@ docker pull "ghcr.io/$owner/$repo/report-service:$sha"
 docker pull "ghcr.io/$owner/$repo/migrate:$sha"
 docker pull "ghcr.io/$owner/$repo/gateway:$sha"
 
-# Confirm digest matches the Actions job summary
+# Confirm digest matches the Actions job summary / release.json
 docker image inspect --format '{{index .RepoDigests 0}}' "ghcr.io/$owner/$repo/gateway:$sha"
 
 # Quick health smoke (placeholder Cloudflare values; no live inference required for /health)
@@ -340,6 +342,26 @@ docker run --rm -p 18002:8002 `
 ```
 
 Also confirm in the GitHub Actions run that **Publish GHCR** listed digests for all four images and that Packages shows the four tags for that commit. Copy those digests into `.env.release` for [Release Compose](#release-compose-ghcr-digest-pins) deploys.
+
+### Verify a GitHub Release manifest
+
+```powershell
+$sha = "<full-commit-sha>"
+$tag = "release-$sha"
+
+# Inspect the release and download release.json
+gh release view $tag
+gh release download $tag --pattern release.json --clobber
+
+# Confirm SHA + all four digests (exact references for compose.release.yml)
+Get-Content .\release.json
+python .github/scripts/write-release-manifest.py --output .\release.json --validate-only
+
+# Map manifest references into .env.release (example for gateway)
+# IMAGE_GATEWAY=<images.gateway.reference from release.json>
+```
+
+Expect `release.json` fields: `schema_version`, `release_tag`, `git_sha`, and `images` entries for `analysis-service`, `report-service`, `migrate`, and `gateway` each with `repository`, `tag`, `digest`, and `reference` (`repo@sha256:...`). If a publish run reports **Release promotion skipped (stale)**, images for that SHA may still exist in GHCR, but no Release was created because `main` had moved on.
 
 ## API summary
 
