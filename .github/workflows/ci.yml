@@ -131,8 +131,8 @@ jobs:
       - name: Install pytest
         run: pip install pytest==8.4.2
 
-      - name: Run NGINX, Compose, and release config tests
-        run: pytest infra/nginx/tests infra/compose/tests infra/release/tests
+      - name: Run NGINX, Compose, release, and deploy config tests
+        run: pytest infra/nginx/tests infra/compose/tests infra/release/tests infra/deploy/tests
 
   docker-build:
     name: Docker Builds

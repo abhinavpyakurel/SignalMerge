@@ -82,7 +82,7 @@ Notes:
 
 ## Release Compose (GHCR digest pins)
 
-`compose.release.yml` is the production runtime contract with **no `build:` directives**. It pulls the four published GHCR images by digest from `.env.release`. Runtime secrets stay in `.env.prod`. Existing `docker-compose.yml` and `compose.prod.yml` are unchanged; this file is for manual digest-pinned deploys only (no automated deployment yet).
+`compose.release.yml` is the production runtime contract with **no `build:` directives**. It pulls the four published GHCR images by digest from `.env.release`. Runtime secrets stay in `.env.prod`. Existing `docker-compose.yml` and `compose.prod.yml` are unchanged. Prefer the manual EC2 pull-deploy script below for digest-pinned rollouts (no systemd timer / CI deploy yet).
 
 ```powershell
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
@@ -141,6 +141,58 @@ Notes:
 - Image values must be digest references (`...@sha256:...`), not moving tags alone.
 - Do not use `up --build` with `compose.release.yml`; builds belong to `compose.prod.yml` / CI.
 - Networking (bridge `signalmerge`), loopback `127.0.0.1:8080`, required secrets, health checks, `ops` migrate profile, and gateway `TRUSTED_PROXY_IP` entrypoint match production Compose.
+
+### Manual EC2 pull-deploy (`deploy_release.py`)
+
+`infra/deploy/deploy_release.py` pulls a **trusted published** GitHub Release (`release-<full-sha>` only), validates `release.json`, and switches only after preflight succeeds. It **never** runs database migrations: if Alembic `current` ≠ candidate migrate image `heads`, deploy aborts **before** changing `.env.release`. Bootstrap state is verified against **running** container digests. Failed release SHAs are not retried. On switch failure it restores the previous `.env.release`, re-pulls/up, and verifies container health **plus** HTTP smoke tests. `.env.prod` secrets are never rewritten. State/locks live under `.deploy/` (gitignored). No systemd timer yet — run manually on the box.
+
+Prerequisites on the EC2 host:
+
+- Repo checkout with `compose.release.yml`
+- Working `.env.prod` (secrets + `TRUSTED_PROXY_IP` + `DATABASE_URL`)
+- `docker` / `docker compose`, `python3`, and `gh` authenticated for private packages/releases as needed
+- GHCR login when images are private
+
+```bash
+cd /opt/signalmerge   # or your checkout path
+
+export SIGNALMERGE_IMAGE_PREFIX="ghcr.io/<owner>/signalmerge"   # lowercase
+export SIGNALMERGE_GITHUB_REPO="<owner>/SignalMerge"
+# export GH_TOKEN=...          # if releases/packages are private
+# echo "$GH_TOKEN" | docker login ghcr.io -u USERNAME --password-stdin
+
+# Deploy the latest trusted published release
+python3 infra/deploy/deploy_release.py
+
+# Or pin an explicit published tag (still validated + allowlisted)
+python3 infra/deploy/deploy_release.py --release-tag release-<full-sha>
+
+# Inspect deploy state after a run
+cat .deploy/state.json
+```
+
+Behavior summary:
+
+| Step | Behavior |
+|---|---|
+| Trust | Only non-draft/non-prerelease tags matching `release-<40-hex>`; asset must be `release.json` |
+| Validate | `schema_version`, tag/SHA consistency, exact `ghcr.io/<prefix>/<service>` allowlist, digest refs |
+| Bootstrap | If no state yet, requires `.env.release` digests to match running analysis/report/gateway images |
+| Lock | Exclusive `.deploy/deploy.lock` directory |
+| Skip | No-op when current digests/SHA already match the candidate |
+| Stale / retry | Refuses older `published_at`; refuses the same SHA recorded in `last_failed` |
+| Alembic | Preflight only: abort if DB `current` ≠ candidate `heads` (no automatic `upgrade`) |
+| Compose | Fails closed if `compose.release.yml` gains `build`/`context`/`dockerfile` or loses required prod contracts |
+| Preflight fail | Leaves active `.env.release` / stack untouched |
+| Rollback | Restores previous `.env.release`, re-pulls/up, verifies health + HTTP smoke; records `last_failed` |
+
+Manual migrations (when preflight reports a revision mismatch):
+
+```bash
+docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release \
+  --profile ops run --rm migrate
+# then re-run: python3 infra/deploy/deploy_release.py
+```
 
 ### Trusted proxy address on EC2
 
@@ -276,10 +328,10 @@ $env:DATABASE_URL = "postgresql+psycopg://signalmerge:signalmerge@127.0.0.1:5432
 alembic upgrade head
 pytest
 
-# Production NGINX hardening + release Compose / release.json contracts
+# Production NGINX / Compose / release.json / deploy-script contracts
 # (template/config always; Docker runtime when available)
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
-pytest infra/nginx/tests infra/compose/tests infra/release/tests
+pytest infra/nginx/tests infra/compose/tests infra/release/tests infra/deploy/tests
 ```
 
 Unit tests mock persistence and Cloudflare. Integration tests (`pytest -m integration`) require PostgreSQL and skip automatically when it is unreachable. Smoke inference tests require explicit `RUN_EMBEDDING_SMOKE=1`. Gateway hardening runtime tests skip when Docker is unavailable.
@@ -293,7 +345,7 @@ PR / every run:
 1. Analysis Service unit tests (no live Cloudflare; `pytest -m "not smoke"`)
 2. Report Service tests against ephemeral Postgres 16.6
 3. Frontend `oxlint` + production build
-4. Gateway NGINX hardening, Compose release, and release.json config tests
+4. Gateway NGINX hardening, Compose release, release.json, and deploy-script tests
 5. Docker image build checks (analysis, report, gateway)
 
 Publish to GHCR (`publish-ghcr` job) runs only after those checks pass, and only when `github.ref` is `refs/heads/main` for:
