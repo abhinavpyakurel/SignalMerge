@@ -132,6 +132,9 @@ jobs:
         run: pip install pytest==8.4.2
 
       - name: Run NGINX, Compose, release, and deploy config tests
+        env:
+          # Deploy Docker integration tests must run (not skip) on CI runners.
+          SIGNALMERGE_REQUIRE_DOCKER: "1"
         run: pytest infra/nginx/tests infra/compose/tests infra/release/tests infra/deploy/tests
 
   docker-build:
@@ -362,7 +365,7 @@ jobs:
           test -n "${DIGEST_REPORT}"
           test -n "${DIGEST_MIGRATE}"
           test -n "${DIGEST_GATEWAY}"
-          python3 .github/scripts/write-release-manifest.py \
+          python3 infra/release/write_release_manifest.py \
             --git-sha "${GITHUB_SHA}" \
             --image-prefix "${IMAGE_PREFIX}" \
             --analysis-digest "${DIGEST_ANALYSIS}" \
@@ -370,7 +373,7 @@ jobs:
             --migrate-digest "${DIGEST_MIGRATE}" \
             --gateway-digest "${DIGEST_GATEWAY}" \
             --output "${RUNNER_TEMP}/release.json"
-          python3 .github/scripts/write-release-manifest.py \
+          python3 infra/release/write_release_manifest.py \
             --output "${RUNNER_TEMP}/release.json" \
             --validate-only
           {

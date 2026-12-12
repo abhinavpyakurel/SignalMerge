@@ -407,7 +407,7 @@ gh release download $tag --pattern release.json --clobber
 
 # Confirm SHA + all four digests (exact references for compose.release.yml)
 Get-Content .\release.json
-python .github/scripts/write-release-manifest.py --output .\release.json --validate-only
+python infra/release/write_release_manifest.py --output .\release.json --validate-only
 
 # Map manifest references into .env.release (example for gateway)
 # IMAGE_GATEWAY=<images.gateway.reference from release.json>

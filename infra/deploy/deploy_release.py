@@ -96,8 +96,11 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _load_manifest_module(repo_root: Path) -> Any:
-    script = repo_root / ".github" / "scripts" / "write-release-manifest.py"
+def _load_manifest_module() -> Any:
+    """Load shared release validation from infra/release (never .github)."""
+    script = (
+        Path(__file__).resolve().parents[1] / "release" / "write_release_manifest.py"
+    )
     spec = importlib.util.spec_from_file_location("write_release_manifest", script)
     if spec is None or spec.loader is None:
         raise DeployError(f"cannot load manifest helper: {script}")
@@ -454,7 +457,7 @@ class Deployer:
         self.smoke_url = smoke_url
         self.health_timeout_sec = health_timeout_sec
         self.sleep = sleep
-        self.manifest_mod = _load_manifest_module(paths.repo_root)
+        self.manifest_mod = _load_manifest_module()
 
     def compose_cmd(self, *args: str, env_release: Path | None = None) -> list[str]:
         release = env_release or self.paths.env_release
@@ -481,7 +484,11 @@ class Deployer:
         return assert_compose_compatible(compose_text)
 
     def running_image_digests(self) -> dict[str, dict[str, str]]:
-        """Return allowlisted digest refs for running app containers."""
+        """Return allowlisted digest refs for running app containers.
+
+        RepoDigests is an image field, not a container field. Inspect the
+        container for its image ID / Config.Image, then inspect the image.
+        """
         images: dict[str, dict[str, str]] = {}
         for name in RUNNING_IMAGE_NAMES:
             result = self.runner.run(
@@ -494,22 +501,48 @@ class Deployer:
                 raise DeployError(
                     f"bootstrap requires running container for service {name}"
                 )
-            inspected = self.runner.run(
+            container_inspected = self.runner.run(
                 [
                     "docker",
                     "inspect",
                     "--format",
-                    "{{json .RepoDigests}}|{{.Config.Image}}",
+                    "{{.Image}}|{{.Config.Image}}",
                     cid[0],
                 ],
                 cwd=self.paths.repo_root,
                 check=False,
             )
-            if inspected.returncode != 0:
-                raise DeployError(f"failed to inspect running container for {name}")
-            raw = inspected.stdout.strip()
-            repo_digests_json, _, config_image = raw.partition("|")
-            digest = self._digest_from_inspect(name, repo_digests_json, config_image)
+            if container_inspected.returncode != 0:
+                detail = (container_inspected.stderr or container_inspected.stdout).strip()
+                raise DeployError(
+                    f"failed to inspect running container for {name}"
+                    + (f": {detail}" if detail else "")
+                )
+            image_id, _, config_image = container_inspected.stdout.strip().partition("|")
+            image_id = image_id.strip()
+            if not image_id:
+                raise DeployError(f"running container for {name} has empty image id")
+            image_inspected = self.runner.run(
+                [
+                    "docker",
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json .RepoDigests}}",
+                    image_id,
+                ],
+                cwd=self.paths.repo_root,
+                check=False,
+            )
+            if image_inspected.returncode != 0:
+                detail = (image_inspected.stderr or image_inspected.stdout).strip()
+                raise DeployError(
+                    f"failed to inspect image for {name}"
+                    + (f": {detail}" if detail else "")
+                )
+            digest = self._digest_from_inspect(
+                name, image_inspected.stdout.strip(), config_image
+            )
             repository = f"{self.image_prefix}/{name}"
             images[name] = {
                 "repository": repository,

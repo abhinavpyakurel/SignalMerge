@@ -152,12 +152,8 @@ def deploy_home(tmp_path: Path) -> Path:
         + "\n",
         encoding="utf-8",
     )
-    github_scripts = root / ".github" / "scripts"
-    github_scripts.mkdir(parents=True)
-    shutil.copy(
-        REPO_ROOT / ".github" / "scripts" / "write-release-manifest.py",
-        github_scripts / "write-release-manifest.py",
-    )
+    # Runtime loads infra/release/write_release_manifest.py relative to the
+    # deploy script under the real repo; fixtures do not need a .github copy.
     return root
 
 
@@ -227,20 +223,32 @@ def _wire_running_bootstrap(runner: FakeRunner, manifest: dict[str, Any]) -> Non
             return subprocess.CompletedProcess(args, 0, f"cid-{service}\n", "")
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    def inspect_handler(args: list[str]) -> subprocess.CompletedProcess[str]:
+    def container_inspect_handler(args: list[str]) -> subprocess.CompletedProcess[str]:
         cid = args[-1]
         name = cid.removeprefix("cid-")
         entry = manifest["images"][name]
-        repo_digests = json.dumps([entry["reference"]])
         config_image = f"{entry['repository']}:{manifest['git_sha']}"
-        if "{{json .RepoDigests}}|{{.Config.Image}}" in " ".join(args):
+        image_id = f"sha256:img-{name}"
+        if "{{.Image}}|{{.Config.Image}}" in " ".join(args):
             return subprocess.CompletedProcess(
-                args, 0, f"{repo_digests}|{config_image}\n", ""
+                args, 0, f"{image_id}|{config_image}\n", ""
             )
+        # Gateway SHA inference uses Config.Image alone.
         return subprocess.CompletedProcess(args, 0, f"{config_image}\n", "")
 
+    def image_inspect_handler(args: list[str]) -> subprocess.CompletedProcess[str]:
+        image_id = args[-1]
+        name = image_id.removeprefix("sha256:img-")
+        entry = manifest["images"][name]
+        return subprocess.CompletedProcess(
+            args, 0, json.dumps([entry["reference"]]) + "\n", ""
+        )
+
     runner.when(lambda a: "compose" in a and "ps" in a and "-q" in a, ps_handler)
-    runner.when(lambda a: a[:2] == ["docker", "inspect"], inspect_handler)
+    runner.when(
+        lambda a: a[:3] == ["docker", "image", "inspect"], image_inspect_handler
+    )
+    runner.when(lambda a: a[:2] == ["docker", "inspect"], container_inspect_handler)
 
 
 class TestComposeCompatibility:
@@ -266,7 +274,7 @@ class TestComposeCompatibility:
 
 class TestManifestTrust:
     def test_rejects_wrong_repository_prefix(self) -> None:
-        mod = DEPLOY._load_manifest_module(REPO_ROOT)
+        mod = DEPLOY._load_manifest_module()
         data = _manifest(prefix="ghcr.io/evil/signalmerge")
         with pytest.raises(DEPLOY.DeployError, match="allowlist"):
             DEPLOY.validate_trusted_manifest(
@@ -277,7 +285,7 @@ class TestManifestTrust:
             )
 
     def test_rejects_tag_sha_mismatch(self) -> None:
-        mod = DEPLOY._load_manifest_module(REPO_ROOT)
+        mod = DEPLOY._load_manifest_module()
         data = _manifest()
         data["release_tag"] = f"release-{SHA_OLD}"
         with pytest.raises(ValueError):
@@ -660,7 +668,7 @@ class TestFailurePathsAndRollback:
 
 class TestFixtureCompatibility:
     def test_valid_release_fixture_passes_trust_gate(self) -> None:
-        mod = DEPLOY._load_manifest_module(REPO_ROOT)
+        mod = DEPLOY._load_manifest_module()
         raw = json.loads(VALID_RELEASE.read_text(encoding="utf-8"))
         validated = DEPLOY.validate_trusted_manifest(
             raw,
@@ -669,3 +677,39 @@ class TestFixtureCompatibility:
             manifest_mod=mod,
         )
         assert validated["git_sha"] == raw["git_sha"]
+
+
+class TestDeploymentBundleIsolation:
+    def test_bundle_loads_without_github_or_full_repo(self, tmp_path: Path) -> None:
+        """Deploy artifacts must work from an isolated tree (no .github)."""
+        bundle = tmp_path / "bundle"
+        deploy_dir = bundle / "infra" / "deploy"
+        release_dir = bundle / "infra" / "release"
+        deploy_dir.mkdir(parents=True)
+        release_dir.mkdir(parents=True)
+        shutil.copy(COMPOSE_RELEASE, bundle / "compose.release.yml")
+        shutil.copy(DEPLOY_SCRIPT, deploy_dir / "deploy_release.py")
+        shutil.copy(
+            REPO_ROOT / "infra" / "release" / "write_release_manifest.py",
+            release_dir / "write_release_manifest.py",
+        )
+        assert not (bundle / ".github").exists()
+
+        spec = importlib.util.spec_from_file_location(
+            "deploy_release_bundle", deploy_dir / "deploy_release.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+
+        mod = module._load_manifest_module()
+        raw = json.loads(VALID_RELEASE.read_text(encoding="utf-8"))
+        validated = module.validate_trusted_manifest(
+            raw,
+            image_prefix="ghcr.io/example/signalmerge",
+            expected_tag=raw["release_tag"],
+            manifest_mod=mod,
+        )
+        assert validated["git_sha"] == raw["git_sha"]
+        assert "RepoDigests" in module.Deployer.running_image_digests.__doc__
