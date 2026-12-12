@@ -7,6 +7,9 @@
 # Generated CI release manifest (attached to GitHub Releases; not committed).
 /release.json
 
+# Local/EC2 pull-deploy state, locks, and work files.
+.deploy/
+
 
 .venv/
 venv/
