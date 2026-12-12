@@ -82,7 +82,7 @@ Notes:
 
 ## Release Compose (GHCR digest pins)
 
-`compose.release.yml` is the production runtime contract with **no `build:` directives**. It pulls the four published GHCR images by digest from `.env.release`. Runtime secrets stay in `.env.prod`. Existing `docker-compose.yml` and `compose.prod.yml` are unchanged. Prefer the manual EC2 pull-deploy script below for digest-pinned rollouts (no systemd timer / CI deploy yet).
+`compose.release.yml` is the production runtime contract with **no `build:` directives**. It pulls the four published GHCR images by digest from `.env.release`. Runtime secrets stay in `.env.prod`. Existing `docker-compose.yml` and `compose.prod.yml` are unchanged. Prefer the EC2 pull-deploy script (and optional systemd timer) below for digest-pinned rollouts on `/home/ubuntu/signalmerge`. CI still does not deploy to EC2.
 
 ```powershell
 cd "C:\Users\ACER\Documents\Changing 2026\SignalMerge"
@@ -144,17 +144,18 @@ Notes:
 
 ### Manual EC2 pull-deploy (`deploy_release.py`)
 
-`infra/deploy/deploy_release.py` pulls a **trusted published** GitHub Release (`release-<full-sha>` only), validates `release.json`, and switches only after preflight succeeds. It **never** runs database migrations: if Alembic `current` ≠ candidate migrate image `heads`, deploy aborts **before** changing `.env.release`. Bootstrap state is verified against **running** container digests. Failed release SHAs are not retried. On switch failure it restores the previous `.env.release`, re-pulls/up, and verifies container health **plus** HTTP smoke tests. `.env.prod` secrets are never rewritten. State/locks live under `.deploy/` (gitignored). No systemd timer yet — run manually on the box.
+`infra/deploy/deploy_release.py` pulls a **trusted published** GitHub Release (`release-<full-sha>` only), validates `release.json`, and switches only after preflight succeeds. It **never** runs database migrations: if Alembic `current` ≠ candidate migrate image `heads`, deploy aborts **before** changing `.env.release`. Bootstrap state is verified against **running** container digests. Failed release SHAs are not retried. On switch failure it restores the previous `.env.release`, re-pulls/up, and verifies container health **plus** HTTP smoke tests. `.env.prod` secrets are never rewritten. State/locks live under `.deploy/` (gitignored). Production checkout path is **`/home/ubuntu/signalmerge`** (do not relocate). Optional systemd units under `infra/deploy/systemd/` can poll every two minutes; they are **not** enabled by default and must not be turned on without explicit approval.
 
 Prerequisites on the EC2 host:
 
-- Repo checkout with `compose.release.yml`
+- Repo checkout at `/home/ubuntu/signalmerge` with `compose.release.yml`
 - Working `.env.prod` (secrets + `TRUSTED_PROXY_IP` + `DATABASE_URL`)
-- `docker` / `docker compose`, `python3`, and `gh` authenticated for private packages/releases as needed
-- GHCR login when images are private
+- `docker` / `docker compose`, `python3`, and `gh`
+- One-time root GHCR login when images are private (`/root/.docker/config.json`); the deployer and systemd unit do **not** run `docker login`
+- GitHub token for private releases via `GH_TOKEN` (manual) or systemd `LoadCredential` (timer)
 
 ```bash
-cd /opt/signalmerge   # or your checkout path
+cd /home/ubuntu/signalmerge
 
 export SIGNALMERGE_IMAGE_PREFIX="ghcr.io/<owner>/signalmerge"   # lowercase
 export SIGNALMERGE_GITHUB_REPO="<owner>/SignalMerge"
@@ -189,6 +190,7 @@ Behavior summary:
 | Preflight fail | Leaves active `.env.release` / stack untouched |
 | Rollback | Restores previous `.env.release`, re-pulls/up, verifies health + HTTP smoke; records `last_failed` |
 | Dry-run | Strictly read-only: real GitHub/Docker/config inspection; prints sanitized plan + explicit unverifiable checks; never writes `.env.*`, `.deploy` state/lock, pulls, or switches the stack |
+| Systemd timer | Optional oneshot every ~2 minutes; same deployer/state/lock; `LoadCredential` for `GH_TOKEN`; journal logging |
 
 Manual migrations (when preflight reports a revision mismatch):
 
@@ -196,6 +198,88 @@ Manual migrations (when preflight reports a revision mismatch):
 docker compose -f compose.release.yml --env-file .env.prod --env-file .env.release \
   --profile ops run --rm migrate
 # then re-run: python3 infra/deploy/deploy_release.py
+```
+
+#### Optional systemd timer (not enabled by default)
+
+Unit files: `infra/deploy/systemd/signalmerge-deploy.service` (oneshot) and `signalmerge-deploy.timer` (`OnBootSec=2min`, then `OnUnitInactiveSec=2min`). The service runs `run-deploy.sh`, which loads `GH_TOKEN` from systemd `LoadCredential` and execs the same `deploy_release.py` (default `.deploy/` state + lock under `/home/ubuntu/signalmerge`). `ProtectHome=read-only` with `ReadWritePaths=/home/ubuntu/signalmerge` keeps other home directories read-only while allowing deploy state writes. Overlaps fail closed on the existing deploy lock.
+
+**Secure installation** (manual; do not enable in CI or without approval):
+
+```bash
+# 1) Non-secret settings
+sudo mkdir -p /etc/signalmerge
+sudo cp /home/ubuntu/signalmerge/infra/deploy/systemd/deploy.env.example /etc/signalmerge/deploy.env
+sudo chown root:root /etc/signalmerge/deploy.env
+sudo chmod 0640 /etc/signalmerge/deploy.env
+sudoedit /etc/signalmerge/deploy.env   # set SIGNALMERGE_IMAGE_PREFIX + SIGNALMERGE_GITHUB_REPO
+
+# 2) GitHub token for `gh release` (never commit; never put in deploy.env)
+sudo install -m 0600 -o root -g root /dev/null /etc/signalmerge/gh_token
+sudoedit /etc/signalmerge/gh_token     # paste token only, no trailing notes
+# or: printf '%s' "$GH_TOKEN" | sudo tee /etc/signalmerge/gh_token >/dev/null && sudo chmod 0600 /etc/signalmerge/gh_token
+
+# 3) One-time root Docker auth for private GHCR (reuses /root/.docker/config.json)
+# echo "$GH_TOKEN" | sudo docker login ghcr.io -u USERNAME --password-stdin
+
+# 4) Install units (paths assume checkout at /home/ubuntu/signalmerge)
+sudo chmod +x /home/ubuntu/signalmerge/infra/deploy/systemd/run-deploy.sh
+sudo cp /home/ubuntu/signalmerge/infra/deploy/systemd/signalmerge-deploy.service \
+        /home/ubuntu/signalmerge/infra/deploy/systemd/signalmerge-deploy.timer \
+        /etc/systemd/system/
+sudo systemctl daemon-reload
+
+# 5) Validate units without enabling automation
+sudo systemctl cat signalmerge-deploy.service signalmerge-deploy.timer
+sudo systemd-analyze verify signalmerge-deploy.service signalmerge-deploy.timer
+
+# 6) One manual oneshot (still not enabling the timer)
+sudo systemctl start signalmerge-deploy.service
+sudo journalctl -u signalmerge-deploy.service -n 100 --no-pager
+
+# 7) Enable the timer ONLY after explicit approval
+# sudo systemctl enable --now signalmerge-deploy.timer
+```
+
+**Credential rotation:**
+
+```bash
+# Replace token file contents; LoadCredential re-reads on each service start.
+sudoedit /etc/signalmerge/gh_token
+sudo chmod 0600 /etc/signalmerge/gh_token
+# Optional: rotate GHCR docker login the same way, then:
+sudo systemctl start signalmerge-deploy.service
+# No daemon-reload needed for token file content changes.
+```
+
+**Manual verification:**
+
+```bash
+sudo systemctl start signalmerge-deploy.service
+echo exit:$?
+sudo journalctl -u signalmerge-deploy.service -n 200 --no-pager
+cat /home/ubuntu/signalmerge/.deploy/state.json
+docker compose -f /home/ubuntu/signalmerge/compose.release.yml \
+  --env-file /home/ubuntu/signalmerge/.env.prod \
+  --env-file /home/ubuntu/signalmerge/.env.release ps
+curl -fsS http://127.0.0.1:8080/health
+# After enabling the timer (approved hosts only):
+# systemctl list-timers signalmerge-deploy.timer
+# systemctl status signalmerge-deploy.timer signalmerge-deploy.service
+```
+
+**Disable automation:**
+
+```bash
+sudo systemctl disable --now signalmerge-deploy.timer
+sudo systemctl stop signalmerge-deploy.service
+# Confirm idle:
+systemctl is-enabled signalmerge-deploy.timer || true
+systemctl list-timers signalmerge-deploy.timer
+# Optional: remove units after disable
+# sudo rm -f /etc/systemd/system/signalmerge-deploy.service \
+#            /etc/systemd/system/signalmerge-deploy.timer
+# sudo systemctl daemon-reload
 ```
 
 ### Trusted proxy address on EC2

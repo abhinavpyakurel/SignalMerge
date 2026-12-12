@@ -1,0 +1,69 @@
+# SignalMerge pull-based deploy (oneshot).
+# Started by signalmerge-deploy.timer or: systemctl start signalmerge-deploy.service
+# Do not enable this unit for boot by itself — enable the timer after approval.
+#
+# Production checkout: /home/ubuntu/signalmerge (do not relocate).
+# Reuses infra/deploy/deploy_release.py (state + lock under <repo>/.deploy).
+# GH_TOKEN via LoadCredential only. Docker pulls use existing root login
+# (/root/.docker/config.json). Never automates Alembic migrations.
+
+[Unit]
+Description=SignalMerge trusted release pull-deploy
+Documentation=file:/home/ubuntu/signalmerge/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/home/ubuntu/signalmerge
+
+# Non-secret config (image prefix / github repo / repo root).
+EnvironmentFile=-/etc/signalmerge/deploy.env
+Environment=SIGNALMERGE_REPO_ROOT=/home/ubuntu/signalmerge
+
+# GitHub token for `gh release` only via LoadCredential (never a unit Environment GH_TOKEN).
+# Install credential file as /etc/signalmerge/gh_token (root:root, mode 0600).
+LoadCredential=gh_token:/etc/signalmerge/gh_token
+
+# --- Dependency preflight (fail closed before deploy) ---
+ExecStartPre=/usr/bin/test -x /usr/bin/python3
+ExecStartPre=/usr/bin/test -x /usr/bin/docker
+ExecStartPre=/usr/bin/test -x /usr/bin/gh
+ExecStartPre=/usr/bin/test -f /home/ubuntu/signalmerge/compose.release.yml
+ExecStartPre=/usr/bin/test -f /home/ubuntu/signalmerge/.env.prod
+ExecStartPre=/usr/bin/test -f /home/ubuntu/signalmerge/infra/deploy/deploy_release.py
+ExecStartPre=/usr/bin/test -x /home/ubuntu/signalmerge/infra/deploy/systemd/run-deploy.sh
+ExecStartPre=/usr/bin/test -r /root/.docker/config.json
+ExecStartPre=/usr/bin/docker info
+ExecStartPre=/usr/bin/docker compose version
+ExecStartPre=/usr/bin/gh --version
+
+# Real deploy: same deployer, state.json, and deploy.lock as manual runs.
+ExecStart=/home/ubuntu/signalmerge/infra/deploy/systemd/run-deploy.sh
+
+# Hardening — ProtectHome keeps /home read-only except ReadWritePaths for the
+# production checkout (atomic .env.release + .deploy state/lock/work writes).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/home/ubuntu/signalmerge
+
+# Journal logging (no credential material in unit files).
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=signalmerge-deploy
+
+# Pull + health/smoke can take several minutes; lock serializes overlaps.
+TimeoutStartSec=15min
+Nice=10

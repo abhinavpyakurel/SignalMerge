@@ -1,0 +1,5 @@
+# Shell/systemd units must stay LF so bash on Linux CI/EC2 accepts `set -o pipefail`.
+infra/deploy/systemd/*.sh text eol=lf
+infra/deploy/systemd/*.service text eol=lf
+infra/deploy/systemd/*.timer text eol=lf
+infra/deploy/systemd/*.example text eol=lf

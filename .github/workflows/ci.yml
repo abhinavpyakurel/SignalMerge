@@ -135,6 +135,8 @@ jobs:
         env:
           # Deploy Docker integration tests must run (not skip) on CI runners.
           SIGNALMERGE_REQUIRE_DOCKER: "1"
+          # Deploy systemd wrapper tests must execute under bash (not skip) on CI.
+          SIGNALMERGE_REQUIRE_BASH: "1"
         run: pytest infra/nginx/tests infra/compose/tests infra/release/tests infra/deploy/tests
 
   docker-build:
