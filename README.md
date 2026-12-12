@@ -161,6 +161,9 @@ export SIGNALMERGE_GITHUB_REPO="<owner>/SignalMerge"
 # export GH_TOKEN=...          # if releases/packages are private
 # echo "$GH_TOKEN" | docker login ghcr.io -u USERNAME --password-stdin
 
+# Read-only plan against real GitHub/Docker/config (no .env / state / stack mutations)
+python3 infra/deploy/deploy_release.py --dry-run
+
 # Deploy the latest trusted published release
 python3 infra/deploy/deploy_release.py
 
@@ -185,6 +188,7 @@ Behavior summary:
 | Compose | Fails closed if `compose.release.yml` gains `build`/`context`/`dockerfile` or loses required prod contracts |
 | Preflight fail | Leaves active `.env.release` / stack untouched |
 | Rollback | Restores previous `.env.release`, re-pulls/up, verifies health + HTTP smoke; records `last_failed` |
+| Dry-run | Strictly read-only: real GitHub/Docker/config inspection; prints sanitized plan + explicit unverifiable checks; never writes `.env.*`, `.deploy` state/lock, pulls, or switches the stack |
 
 Manual migrations (when preflight reports a revision mismatch):
 
@@ -407,7 +411,7 @@ gh release download $tag --pattern release.json --clobber
 
 # Confirm SHA + all four digests (exact references for compose.release.yml)
 Get-Content .\release.json
-python .github/scripts/write-release-manifest.py --output .\release.json --validate-only
+python infra/release/write_release_manifest.py --output .\release.json --validate-only
 
 # Map manifest references into .env.release (example for gateway)
 # IMAGE_GATEWAY=<images.gateway.reference from release.json>

@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SCRIPT = REPO_ROOT / ".github" / "scripts" / "write-release-manifest.py"
+SCRIPT = REPO_ROOT / "infra" / "release" / "write_release_manifest.py"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 VALID_FIXTURE = REPO_ROOT / "infra" / "release" / "testdata" / "release.valid.json"
 
@@ -159,7 +159,8 @@ class TestPublishWorkflowReleaseContracts:
         text = WORKFLOW.read_text(encoding="utf-8")
         block = _job_block(text, "publish-ghcr")
         assert "id: digests" in block
-        assert "write-release-manifest.py" in block
+        assert "infra/release/write_release_manifest.py" in block
+        assert ".github/scripts/write-release-manifest.py" not in block
         assert "origin/main" in block
         assert "gh release create" in block
         assert "release.json" in block

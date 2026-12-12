@@ -54,6 +54,18 @@ The project is also a hands-on production software engineering learning environm
 - Do not enable paid services or incur charges without explicit permission.
 - Never perform unrestricted load testing against public infrastructure.
 
+## Infrastructure Engineering Guardrails
+- Test external CLI and service contracts against real dependencies in CI. Mocked tests alone are insufficient.
+- Deployment artifacts must be self-contained and tested independently of the source repository.
+- Runtime code must never depend on `.github/`. Place shared release logic in `infra/release/`.
+- Infrastructure scripts that modify production must support a strictly read-only `--dry-run` mode.
+- Dry runs must report unverifiable checks explicitly and never expose secrets.
+- Verify actual runtime state rather than trusting configuration files alone.
+- Fail closed when safety cannot be established.
+- Never automate database migrations without an explicitly approved migration strategy.
+- Deployment changes must include failure-path, idempotency and rollback tests.
+- Never bypass failing safety checks merely to make a deployment succeed.
+
 ## Git
 - Use focused feature branches.
 - Do not commit, push, merge or force-push without explicit approval.
