@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -713,3 +714,220 @@ class TestDeploymentBundleIsolation:
         )
         assert validated["git_sha"] == raw["git_sha"]
         assert "RepoDigests" in module.Deployer.running_image_digests.__doc__
+
+
+def _production_fingerprints(root: Path) -> dict[str, str | None]:
+    """Content hashes for production-adjacent paths dry-run must not touch."""
+    paths = [
+        root / ".env.prod",
+        root / ".env.release",
+        root / "compose.release.yml",
+        root / ".deploy" / "state.json",
+        root / ".deploy" / "env.release.previous",
+    ]
+    out: dict[str, str | None] = {}
+    for path in paths:
+        key = str(path.relative_to(root))
+        if not path.is_file():
+            out[key] = None
+            continue
+        out[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    out[".deploy/deploy.lock"] = "present" if (root / ".deploy" / "deploy.lock").is_dir() else None
+    out[".deploy"] = "present" if (root / ".deploy").exists() else None
+    return out
+
+
+def _wire_dry_run_reads(runner: FakeRunner, *, migrate_present: bool = True) -> None:
+    runner.when(
+        lambda a: "ps" in a and "--format" in a,
+        lambda a: subprocess.CompletedProcess(a, 0, _ok_ps(), ""),
+    )
+    if migrate_present:
+        runner.when(
+            lambda a: a[:3] == ["docker", "image", "inspect"],
+            lambda a: subprocess.CompletedProcess(a, 0, "[]\n", ""),
+        )
+        _wire_alembic_match(runner)
+    else:
+        runner.when(
+            lambda a: a[:3] == ["docker", "image", "inspect"],
+            lambda a: subprocess.CompletedProcess(a, 1, "", "No such image"),
+        )
+
+
+class TestDryRunReadOnly:
+    def test_dry_run_plans_deploy_without_production_mutations(
+        self, deploy_home: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        previous = _manifest(
+            sha=SHA_OLD,
+            digests={
+                "analysis-service": _digest("1"),
+                "report-service": _digest("2"),
+                "migrate": _digest("3"),
+                "gateway": _digest("4"),
+            },
+        )
+        (deploy_home / ".env.release").write_text(
+            DEPLOY.env_release_text(previous), encoding="utf-8"
+        )
+        runner = FakeRunner()
+        candidate = _manifest()
+        github = FakeGitHub(
+            candidate["release_tag"],
+            candidate,
+            published_at="2026-03-05T00:00:00Z",
+        )
+        deployer = _make_deployer(deploy_home, runner, github)
+        state = DEPLOY.empty_state()
+        state["current"] = DEPLOY.release_record(previous, status="success")
+        state["current"]["published_at"] = "2026-01-01T00:00:00Z"
+        DEPLOY.save_state(deployer.paths.state_file, state)
+        _wire_dry_run_reads(runner, migrate_present=True)
+
+        before = _production_fingerprints(deploy_home)
+        assert deployer.deploy(dry_run=True) == 0
+        after = _production_fingerprints(deploy_home)
+        assert after == before
+
+        assert not any("pull" in c for c in runner.calls)
+        assert not any("up" in c and "-d" in c for c in runner.calls)
+        assert not any("upgrade" in c for c in runner.calls)
+        assert any(c[:2] == ["docker", "run"] and "heads" in c for c in runner.calls)
+        assert any(c[:2] == ["docker", "run"] and "current" in c for c in runner.calls)
+
+        out = capsys.readouterr().out
+        assert "dry-run: read-only plan" in out
+        assert "== Verified ==" in out
+        assert "== Planned actions (not executed) ==" in out
+        assert "== Unverifiable without mutating ==" in out
+        assert "would deploy" in out
+        assert candidate["release_tag"] in out
+        assert "CLOUDFLARE_API_TOKEN" not in out
+        assert "postgresql+psycopg://" not in out
+        assert "DATABASE_URL=" not in out
+
+    def test_dry_run_skip_unchanged_does_not_write_state(
+        self, deploy_home: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        runner = FakeRunner()
+        manifest = _manifest()
+        github = FakeGitHub(manifest["release_tag"], manifest)
+        deployer = _make_deployer(deploy_home, runner, github)
+        state = DEPLOY.empty_state()
+        state["current"] = DEPLOY.release_record(manifest, status="success")
+        DEPLOY.save_state(deployer.paths.state_file, state)
+        _wire_dry_run_reads(runner, migrate_present=False)
+        before = _production_fingerprints(deploy_home)
+
+        assert deployer.deploy(dry_run=True) == 0
+        assert _production_fingerprints(deploy_home) == before
+        assert runner.calls  # real reads happened
+        assert not any("pull" in c for c in runner.calls)
+        out = capsys.readouterr().out
+        assert "would skip unchanged" in out
+        assert "Unverifiable without mutating" in out
+
+    def test_dry_run_alembic_mismatch_fails_closed_without_mutations(
+        self, deploy_home: Path
+    ) -> None:
+        previous = _manifest(
+            sha=SHA_OLD,
+            digests={
+                "analysis-service": _digest("1"),
+                "report-service": _digest("2"),
+                "migrate": _digest("3"),
+                "gateway": _digest("4"),
+            },
+        )
+        previous_env = DEPLOY.env_release_text(previous)
+        (deploy_home / ".env.release").write_text(previous_env, encoding="utf-8")
+        runner = FakeRunner()
+        candidate = _manifest()
+        github = FakeGitHub(
+            candidate["release_tag"],
+            candidate,
+            published_at="2026-03-05T00:00:00Z",
+        )
+        deployer = _make_deployer(deploy_home, runner, github)
+        state = DEPLOY.empty_state()
+        state["current"] = DEPLOY.release_record(previous, status="success")
+        state["current"]["published_at"] = "2026-01-01T00:00:00Z"
+        DEPLOY.save_state(deployer.paths.state_file, state)
+
+        runner.when(
+            lambda a: "ps" in a and "--format" in a,
+            lambda a: subprocess.CompletedProcess(a, 0, _ok_ps(), ""),
+        )
+        runner.when(
+            lambda a: a[:3] == ["docker", "image", "inspect"],
+            lambda a: subprocess.CompletedProcess(a, 0, "[]\n", ""),
+        )
+        runner.when(
+            lambda a: a[:2] == ["docker", "run"] and "heads" in a,
+            lambda a: subprocess.CompletedProcess(a, 0, "20261127_0001 (head)\n", ""),
+        )
+        runner.when(
+            lambda a: a[:2] == ["docker", "run"] and "current" in a,
+            lambda a: subprocess.CompletedProcess(a, 0, "old_revision\n", ""),
+        )
+        before = _production_fingerprints(deploy_home)
+
+        with pytest.raises(DEPLOY.DeployError, match="alembic revision mismatch"):
+            deployer.deploy(dry_run=True)
+
+        assert _production_fingerprints(deploy_home) == before
+        assert (deploy_home / ".env.release").read_text(encoding="utf-8") == previous_env
+        assert not any("pull" in c for c in runner.calls)
+        assert not any("up" in c and "-d" in c for c in runner.calls)
+        assert not (deploy_home / ".deploy" / "deploy.lock").exists()
+
+    def test_dry_run_missing_migrate_image_reports_unverifiable_alembic(
+        self, deploy_home: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        previous = _manifest(
+            sha=SHA_OLD,
+            digests={
+                "analysis-service": _digest("1"),
+                "report-service": _digest("2"),
+                "migrate": _digest("3"),
+                "gateway": _digest("4"),
+            },
+        )
+        (deploy_home / ".env.release").write_text(
+            DEPLOY.env_release_text(previous), encoding="utf-8"
+        )
+        runner = FakeRunner()
+        candidate = _manifest()
+        github = FakeGitHub(
+            candidate["release_tag"],
+            candidate,
+            published_at="2026-03-05T00:00:00Z",
+        )
+        deployer = _make_deployer(deploy_home, runner, github)
+        state = DEPLOY.empty_state()
+        state["current"] = DEPLOY.release_record(previous, status="success")
+        state["current"]["published_at"] = "2026-01-01T00:00:00Z"
+        DEPLOY.save_state(deployer.paths.state_file, state)
+        _wire_dry_run_reads(runner, migrate_present=False)
+        before = _production_fingerprints(deploy_home)
+
+        assert deployer.deploy(dry_run=True) == 0
+        assert _production_fingerprints(deploy_home) == before
+        assert not any(c[:2] == ["docker", "run"] and "heads" in c for c in runner.calls)
+        out = capsys.readouterr().out
+        assert "alembic current vs candidate heads" in out
+        assert "refusing to docker-pull during dry-run" in out
+        assert "would deploy" in out
+
+    def test_cli_dry_run_flag_wired(self) -> None:
+        args = DEPLOY.parse_args(
+            [
+                "--image-prefix",
+                PREFIX,
+                "--github-repo",
+                "example/signalmerge",
+                "--dry-run",
+            ]
+        )
+        assert args.dry_run is True

@@ -6,6 +6,10 @@ images, switches the stack only after preflight checks, verifies health/smoke,
 and rolls back automatically on failure. Never runs database migrations —
 Alembic current must already equal the candidate migrate image head. Production
 secrets in .env.prod are never rewritten. No systemd timer — manual EC2 use.
+
+``--dry-run`` is strictly read-only: real GitHub/Docker/config inspection only,
+no lock/state/env/stack mutations, sanitized plan output, and explicit
+unverifiable checks.
 """
 
 from __future__ import annotations
@@ -914,7 +918,179 @@ class Deployer:
                 ) from rollback_exc
         save_state(self.paths.state_file, state)
 
-    def deploy(self, *, release_tag: str | None = None) -> int:
+    def image_available(self, reference: str) -> bool:
+        result = self.runner.run(
+            ["docker", "image", "inspect", reference],
+            cwd=self.paths.repo_root,
+            check=False,
+        )
+        return result.returncode == 0
+
+    def lock_held(self) -> bool:
+        return self.paths.lock_dir.is_dir()
+
+    def current_stack_health_snapshot(self) -> str:
+        """Read-only compose ps summary for dry-run reporting."""
+        result = self.runner.run(
+            self.compose_cmd("ps", "--format", "json"),
+            cwd=self.paths.repo_root,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            return f"unreadable ({detail or f'exit {result.returncode}'})"
+        if self._compose_ps_healthy(result.stdout):
+            return "healthy"
+        return "not-healthy-or-incomplete"
+
+    def _print_dry_run_report(
+        self,
+        *,
+        verified: list[str],
+        planned: list[str],
+        unverifiable: list[str],
+        outcome: str,
+    ) -> None:
+        print("dry-run: read-only plan (no production mutations)")
+        print("== Verified ==")
+        for line in verified:
+            print(f"- {line}")
+        if planned:
+            print("== Planned actions (not executed) ==")
+            for line in planned:
+                print(f"- {line}")
+        print("== Unverifiable without mutating ==")
+        if unverifiable:
+            for line in unverifiable:
+                print(f"- {line}")
+        else:
+            print("- (none)")
+        print(f"dry-run OK: {outcome}")
+
+    def dry_run(self, *, release_tag: str | None = None) -> int:
+        """Strictly read-only deploy plan using real GitHub/Docker/config inspection."""
+        verified: list[str] = []
+        planned: list[str] = []
+        unverifiable: list[str] = [
+            "candidate image pull success from registry (docker pull mutates local image store)",
+            "switched compose stack becoming healthy after up -d",
+            "HTTP smoke POST success (skipped: would create analysis data)",
+            "post-switch running container digests matching candidate",
+        ]
+
+        fingerprint = self.ensure_prerequisites()
+        verified.append(
+            f"compose.release.yml contract OK (fingerprint={fingerprint[:12]}…)"
+        )
+        verified.append(
+            f".env.prod present (secrets not displayed; path={self.paths.env_prod.name})"
+        )
+
+        if self.lock_held():
+            verified.append(
+                f"deploy lock currently held at {self.paths.lock_dir.name} "
+                "(dry-run does not acquire or clear it)"
+            )
+        else:
+            verified.append("deploy lock not held")
+
+        # In-memory bootstrap only — never persists state.json.
+        state = self.initialize_state_from_deployed(load_state(self.paths.state_file))
+        current = state.get("current") or {}
+        if current.get("bootstrapped_from"):
+            verified.append(
+                "bootstrap digests match running containers + .env.release "
+                f"(git_sha={current.get('git_sha') or 'unknown'})"
+            )
+        elif current.get("git_sha"):
+            verified.append(
+                f"loaded deploy state current git_sha={current.get('git_sha')}"
+            )
+        else:
+            verified.append("no current release state (fresh or empty host)")
+
+        stack_health = self.current_stack_health_snapshot()
+        if stack_health in {"healthy", "not-healthy-or-incomplete"}:
+            verified.append(f"current compose ps health snapshot: {stack_health}")
+        else:
+            unverifiable.append(f"current compose ps health: {stack_health}")
+
+        with tempfile.TemporaryDirectory(prefix="signalmerge-dry-run-") as tmp:
+            asset_path = Path(tmp) / "release.json"
+            if release_tag:
+                meta = self.github.release_meta(release_tag)
+            else:
+                meta = self.github.latest_trusted_release()
+            self.github.download_release_json(meta["tag"], asset_path)
+            raw = read_json(asset_path)
+            manifest = validate_trusted_manifest(
+                raw,
+                image_prefix=self.image_prefix,
+                expected_tag=meta["tag"],
+                manifest_mod=self.manifest_mod,
+            )
+
+        verified.append(
+            f"GitHub release {manifest['release_tag']} "
+            f"published_at={meta.get('published_at') or 'unknown'}"
+        )
+        verified.append(
+            "manifest trust OK (schema, allowlisted repositories, digest refs)"
+        )
+        for name in IMAGE_NAMES:
+            digest = manifest["images"][name]["digest"]
+            verified.append(f"candidate {name} digest={digest}")
+
+        if self.skip_unchanged(state, manifest):
+            self._print_dry_run_report(
+                verified=verified,
+                planned=[],
+                unverifiable=unverifiable,
+                outcome=f"would skip unchanged release {manifest['release_tag']}",
+            )
+            return 0
+
+        self.assert_not_previously_failed(state, manifest)
+        verified.append("candidate SHA not recorded in last_failed")
+        self.assert_not_stale(state, manifest, meta.get("published_at") or "")
+        verified.append("candidate is not stale vs current published_at")
+
+        migrate_ref = manifest["images"]["migrate"]["reference"]
+        if self.image_available(migrate_ref):
+            self.assert_alembic_ready(manifest)
+            verified.append(
+                "alembic preflight OK (DB current matches candidate migrate heads; "
+                "no upgrade run)"
+            )
+        else:
+            unverifiable.append(
+                "alembic current vs candidate heads "
+                f"(migrate image not present locally: {migrate_ref}; "
+                "refusing to docker-pull during dry-run)"
+            )
+
+        planned.extend(
+            [
+                f"backup .env.release to {self.paths.env_release_backup.name}",
+                f"atomic write .env.release for {manifest['release_tag']}",
+                "docker compose pull (digest-pinned images)",
+                "docker compose up -d --remove-orphans",
+                "wait for compose healthy + HTTP smoke GET/POST",
+                f"persist .deploy/state.json current={manifest['release_tag']}",
+            ]
+        )
+        self._print_dry_run_report(
+            verified=verified,
+            planned=planned,
+            unverifiable=unverifiable,
+            outcome=f"would deploy {manifest['release_tag']}",
+        )
+        return 0
+
+    def deploy(self, *, release_tag: str | None = None, dry_run: bool = False) -> int:
+        if dry_run:
+            return self.dry_run(release_tag=release_tag)
+
         self.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.paths.work_dir.mkdir(parents=True, exist_ok=True)
         fingerprint = self.ensure_prerequisites()
@@ -1023,6 +1199,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--health-url",
         default="http://127.0.0.1:8080/health",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Strictly read-only plan: real GitHub/Docker/config inspection only; "
+            "never mutates .env.*, .deploy state/lock, or the running stack"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1042,7 +1226,7 @@ def main(argv: list[str] | None = None) -> int:
         health_url=args.health_url,
     )
     try:
-        return deployer.deploy(release_tag=args.release_tag)
+        return deployer.deploy(release_tag=args.release_tag, dry_run=args.dry_run)
     except DeployFailed as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
