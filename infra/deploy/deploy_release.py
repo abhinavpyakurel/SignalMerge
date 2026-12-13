@@ -5,7 +5,9 @@ Fetches a trusted GitHub Release, validates the manifest, pulls digest-pinned
 images, switches the stack only after preflight checks, verifies health/smoke,
 and rolls back automatically on failure. Never runs database migrations —
 Alembic current must already equal the candidate migrate image head. Production
-secrets in .env.prod are never rewritten. No systemd timer — manual EC2 use.
+secrets in .env.prod are never rewritten. Optional systemd oneshot + timer unit
+files live under infra/deploy/systemd/ for /home/ubuntu/signalmerge (not enabled
+by default; see README).
 
 ``--dry-run`` is strictly read-only: real GitHub/Docker/config inspection only,
 no lock/state/env/stack mutations, sanitized plan output, and explicit

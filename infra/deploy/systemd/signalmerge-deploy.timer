@@ -1,0 +1,19 @@
+# Poll for new trusted releases every two minutes after the last deploy finishes.
+# Do not enable on production without explicit approval.
+# Overlapping ticks are refused by .deploy/deploy.lock inside deploy_release.py.
+
+[Unit]
+Description=SignalMerge deploy every two minutes
+Documentation=file:/home/ubuntu/signalmerge/README.md
+Requires=signalmerge-deploy.service
+
+[Timer]
+# First run shortly after boot; then two minutes after each oneshot completes.
+OnBootSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+Persistent=true
+Unit=signalmerge-deploy.service
+
+[Install]
+WantedBy=timers.target
